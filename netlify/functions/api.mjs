@@ -5,8 +5,9 @@
 // 응답의 source/is_live로 항상 실데이터 여부를 알린다.
 import { generateTrades } from './lib/mockTrades.mjs'
 import { ALL_SGG, REGIONS } from './lib/regionCodes.mjs'
-import { readIndex, readShard, computeStats, TYPE_SHARD_TYPES, COMPLEX_TYPES } from './lib/storage.mjs'
+import { readIndex, readShard, progressFrom, computeStats, TYPE_SHARD_TYPES, COMPLEX_TYPES } from './lib/storage.mjs'
 import { generateAuctions } from './lib/mockAuctions.mjs'
+import { readRunState } from './lib/runState.mjs'
 import { scoreTotal } from './lib/auctionScore.mjs'
 import {
   readAuctionIndex,
@@ -272,6 +273,20 @@ const handle = async (req) => {
   const index = await readIndex()
 
   if (path === '/health') {
+    const [rawIndex, auctionIndex, tradeRun, auctionRun] = await Promise.all([
+      readShard('index.json'),
+      readAuctionIndex(),
+      // 실행 기록을 못 읽어도 상태 API는 답해야 한다. 기록 없음은 아래에서 그대로 드러난다.
+      readRunState('trades').catch(() => ({})),
+      readRunState('auctions').catch(() => ({})),
+    ])
+    const progress = progressFrom(rawIndex)
+    // 실패 사유는 공개하지 않는다. 함수 로그와 ops 스토어에 있다.
+    const runSummary = (run) => ({
+      last_success_at: run.last_success_at || null,
+      last_finished_at: run.last_finished_at || null,
+      consecutive_failures: run.consecutive_failures || 0,
+    })
     return json({
       status: 'ok',
       db: Boolean(index),
@@ -281,6 +296,25 @@ const handle = async (req) => {
       total_items: index?.total_items || 0,
       months: index?.months || null,
       collect_stats: index?.stats || null,
+      /**
+       * 수집이 살아 있는지. 위의 last_update는 오래된 실거래를 null로 감추므로
+       * (readIndex의 7일 기준) 언제 멈췄는지는 여기서 본다.
+       */
+      collection: {
+        trades: {
+          ...runSummary(tradeRun),
+          data_updated_at: rawIndex?.last_update || null,
+          /** 보름 넘게 빠짐없이 받지 못한 시군구. 평소엔 닷새면 전국을 한 바퀴 돈다. */
+          overdue_regions: ALL_SGG.filter(
+            ({ code }) => !(Date.now() - Date.parse(progress[code]?.done || '') < 15 * 86_400_000)
+          ).length,
+        },
+        auctions: {
+          ...runSummary(auctionRun),
+          data_updated_at: auctionIndex?.last_update || null,
+          division_watermarks: auctionIndex?.division_watermarks || {},
+        },
+      },
       version: 'trades-2.0.0-sharded',
     })
   }

@@ -57,21 +57,45 @@ export const SERVICES = {
 /** 기본 수집 대상 */
 export const DEFAULT_SERVICE_IDS = ['APT_TRADE', 'APT_RENT', 'OFFI_TRADE', 'NRG_TRADE', 'LAND_TRADE']
 
+/** 한 조회(시군구×월×종목)에서 넘길 수 있는 최대 페이지. 비정상 totalCount로 무한히 도는 것을 막는다. */
+const MAX_PAGES = 10
+
 /**
- * 시군구 + 계약월 단위로 실거래 내역을 조회한다.
+ * 시군구 + 계약월 단위로 실거래 내역을 **끝 페이지까지** 조회한다.
+ *
+ * 예전에는 1페이지(1,000건)만 받았다. 송파구·구로구·화성시처럼 거래가 많은 곳의
+ * 아파트 전월세는 한 달에 1,000건을 넘어, 넘친 만큼 조용히 빠졌다
+ * (2026-12-19 확인: 저장된 구간 24개가 900~1,000건에 몰려 있었다).
  * @param {object} opts
  * @param {string} opts.serviceKey  data.go.kr 서비스키 (디코딩된 원본)
  * @param {object} opts.service     SERVICES 중 하나
  * @param {string} opts.lawdCd      법정동코드 5자리
  * @param {string} opts.dealYmd     'YYYYMM'
  * @param {number} [opts.numOfRows]
+ * @param {() => void} [opts.beforeCall] 실제 API 호출 직전마다 불린다. 호출 예산을 세고, 넘으면 던진다.
  */
-export async function fetchTrades({ serviceKey, service, lawdCd, dealYmd, numOfRows = 1000 }) {
+export async function fetchTrades({ beforeCall = () => {}, numOfRows = 1000, ...query }) {
+  const items = []
+  let cancelled = 0
+  for (let pageNo = 1; pageNo <= MAX_PAGES; pageNo++) {
+    beforeCall()
+    const page = await fetchTradePage({ ...query, numOfRows, pageNo })
+    items.push(...page.items)
+    cancelled += page.cancelled
+    if (pageNo * numOfRows >= page.total) break
+    if (page.rawCount === 0) throw new Error(`${pageNo}페이지가 비어 있습니다(전체 ${page.total}건)`)
+  }
+  // 해제 건수는 수집 로그에서 확인할 수 있도록 배열에 비열거 속성으로 붙인다.
+  Object.defineProperty(items, 'cancelledCount', { value: cancelled, enumerable: false })
+  return items
+}
+
+async function fetchTradePage({ serviceKey, service, lawdCd, dealYmd, numOfRows, pageNo }) {
   const params = new URLSearchParams({
     serviceKey: normalizeServiceKey(serviceKey),
     LAWD_CD: lawdCd,
     DEAL_YMD: dealYmd,
-    pageNo: '1',
+    pageNo: String(pageNo),
     numOfRows: String(numOfRows),
   })
   const url = `${BASE}/${service.path}?${params}`
@@ -84,11 +108,15 @@ export async function fetchTrades({ serviceKey, service, lawdCd, dealYmd, numOfR
   const err = readError(xml)
   if (err) throw new Error(err)
   if (!res.ok) throw new Error(`data.go.kr HTTP ${res.status}`)
+  // 점검 안내 HTML 등은 200으로 와도 정상 응답이 아니다. "거래 0건"으로 읽히면 안 된다.
+  if (!pick(xml, 'totalCount')) throw new Error('data.go.kr 응답 형식이 올바르지 않습니다(totalCount 없음)')
 
   const items = []
   let cancelled = 0
+  let rawCount = 0
   for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
     const b = m[1]
+    rawCount++
 
     // 상세자료의 해제여부: 'O'면 계약이 해제된 거래.
     // 실제로 성사되지 않은 가격이라 시세 통계에 넣으면 왜곡되므로 제외한다.
@@ -178,9 +206,7 @@ export async function fetchTrades({ serviceKey, service, lawdCd, dealYmd, numOfR
     })
   }
 
-  // 해제 건수는 수집 로그에서 확인할 수 있도록 배열에 비열거 속성으로 붙인다.
-  Object.defineProperty(items, 'cancelledCount', { value: cancelled, enumerable: false })
-  return items
+  return { items, cancelled, rawCount, total: toInt(pick(xml, 'totalCount')) }
 }
 
 /** 최근 N개월치 'YYYYMM' 목록 (당월 포함, 최신순) */

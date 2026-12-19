@@ -22,6 +22,7 @@ import {
   mergeItems,
   readShard,
   reconcileFromShards,
+  progressFrom,
 } from '../netlify/functions/lib/storage.mjs'
 import { ALL_SGG } from '../netlify/functions/lib/regionCodes.mjs'
 
@@ -124,6 +125,7 @@ const rebuildOnly = async (force) => {
       last_update: idx.last_update || new Date().toISOString(),
       source: idx.source || 'molit',
       months: idx.months || [],
+      sgg_progress: progressFrom(idxPrev),
       stats: { ...(idx.stats || {}), rebuilt_at: new Date().toISOString() },
     },
     // rebuild는 "샤드 파일이 진실"이라는 별도 경로라 축소 가드와 별개로
@@ -148,7 +150,11 @@ const main = async () => {
     )
   }
 
-  const months = Number(arg('months', 3))
+  // --months 를 안 주면 지역마다 마지막 수집 이후를 채우고, 가장 오래된 지역부터 돈다.
+  // 한도 때문에 하루에 다 못 돌아도, 다음 날 다시 실행하면 남은 지역부터 이어진다.
+  const monthsArg = arg('months', '')
+  const months = monthsArg ? Number(monthsArg) : undefined
+  const prevIndex = await readShard('index.json')
   const maxCalls = Number(arg('max', 700))
   const sidoArg = arg('sido', '')
   const sidoFilter = sidoArg ? sidoArg.split(',').map((s) => s.trim()) : undefined
@@ -157,17 +163,19 @@ const main = async () => {
   const serviceIds = servicesArg ? servicesArg.split(',').map((s) => s.trim().toUpperCase()) : undefined
 
   console.log(
-    `수집 시작 — 최근 ${months}개월, 최대 ${maxCalls}회 호출` +
+    `수집 시작 — ${months ? `최근 ${months}개월` : '마지막 수집 이후'}, 최대 ${maxCalls}회 호출` +
       (sidoFilter ? `, 지역: ${sidoFilter.join(', ')}` : ', 전국') +
       (serviceIds ? `, 종목: ${serviceIds.join(', ')}` : '')
   )
 
-  const { payload, errors, fatal } = await collectTrades({
+  const { payload, completedSgg, errors, fatal } = await collectTrades({
     serviceKey,
     months,
     maxCalls,
     sidoFilter,
     serviceIds,
+    progress: progressFrom(prevIndex),
+    knownTypes: Object.keys(prevIndex?.type_totals || {}),
     onProgress: (m) => console.log('  ', m),
   })
 
@@ -187,7 +195,8 @@ const main = async () => {
   const { stats } = payload
   console.log(
     `\n수집 결과: ${stats.deduped}건 ` +
-      `(호출 ${stats.calls}/${stats.planned}회, 실패 ${stats.errors}건, ${stats.elapsed_sec}초)`
+      `(호출 ${stats.calls}/${stats.planned}회, 실패 ${stats.errors}건, ${stats.elapsed_sec}초, ` +
+      `시군구 ${completedSgg.length}곳 완료${stats.stopped ? `, 중단 사유: ${stats.stopped}` : ''})`
   )
 
   if (errors.length) {
@@ -215,7 +224,7 @@ const main = async () => {
         `\n기존 ${existing.length.toLocaleString()}건과 병합 → ` +
           `${merged.length.toLocaleString()}건 (신규 ${(merged.length - existing.length).toLocaleString()}건)`
       )
-      finalPayload = { ...payload, items: merged }
+      finalPayload = { ...finalPayload, items: merged }
     }
   }
 

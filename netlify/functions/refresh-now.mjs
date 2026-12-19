@@ -4,25 +4,19 @@
 //
 //   curl -X POST "https://<사이트>/trigger/refresh" -H "X-Refresh-Token: <REFRESH_TOKEN>"
 //
+// 동기 함수라 60초에 잘린다. 범위를 좁힌 확인·보충용이고, 평소 수집과 같은 긴 실행은
+// collect-worker-background 를 직접 부른다.
+//
 // 옵션: ?months=1&max_calls=100&sido=서울  (테스트용으로 범위를 줄일 때)
 //   ?reconcile=1  API를 호출하지 않고, 남아있는 시군구 샤드 파일을 전부 직접
 //                 읽어 index.json을 다시 만든다. index가 과거 버그로 일부
 //                 지역을 잃어버렸을 때 재수집 없이 복구하는 용도.
-import { createHash, timingSafeEqual } from 'node:crypto'
 import { getStore } from '@netlify/blobs'
-import { collectTrades } from './lib/collect.mjs'
-import { mergeWithStored, writeShardsToStore, reconcileFromShards, readShard } from './lib/storage.mjs'
+import { writeShardsToStore, reconcileFromShards, readShard, progressFrom } from './lib/storage.mjs'
+import { runTradeRefresh } from './lib/refreshTrades.mjs'
+import { hasValidToken } from './lib/auth.mjs'
+import { isRunning, readRunState, recordRun } from './lib/runState.mjs'
 import { ALL_SGG } from './lib/regionCodes.mjs'
-
-/**
- * 길이 노출 없이 두 문자열을 상수 시간으로 비교한다.
- * 길이가 다르면 timingSafeEqual이 예외를 던지므로, 해시를 떠서 항상 같은 길이로 맞춘다.
- */
-const timingSafeEqualStr = (a, b) => {
-  const ha = createHash('sha256').update(String(a)).digest()
-  const hb = createHash('sha256').update(String(b)).digest()
-  return timingSafeEqual(ha, hb)
-}
 
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body, null, 2), {
@@ -33,16 +27,17 @@ const json = (body, status = 200) =>
 export default async (req) => {
   if (req.method !== 'POST') return json({ detail: 'POST로 호출하세요.' }, 405)
 
-  const expected = process.env.REFRESH_TOKEN || ''
-  if (!expected) {
+  if (!process.env.REFRESH_TOKEN) {
     return json({ detail: 'REFRESH_TOKEN 환경변수가 설정되지 않아 수동 트리거가 비활성 상태입니다.' }, 503)
   }
-  const provided = req.headers.get('x-refresh-token') || ''
-  // 문자열 `!==` 는 첫 다른 바이트에서 즉시 끝나 비교 시간이 토큰과의 일치 길이에
-  // 비례한다. 실무상 원격 공격은 어렵지만, 상수 시간 비교가 더 싸므로 그쪽을 쓴다.
-  if (!timingSafeEqualStr(provided, expected)) return json({ detail: '인증 실패' }, 401)
+  if (!hasValidToken(req)) return json({ detail: '인증 실패' }, 401)
 
   const url = new URL(req.url)
+  /** 숫자 파라미터. 숫자가 아니면 기본값을 쓴다(NaN이 들어가면 상한이 통째로 풀린다). */
+  const num = (name, fallback, min, max) => {
+    const v = Number(url.searchParams.get(name) || fallback)
+    return Math.min(max, Math.max(min, Number.isFinite(v) ? v : fallback))
+  }
 
   // ?target=auctions 로 공매 수집도 같은 토큰 보호 아래 즉시 돌릴 수 있다.
   // 실거래와 스토어·예산이 완전히 분리돼 있어 서로 영향을 주지 않는다.
@@ -54,24 +49,25 @@ export default async (req) => {
     // 스케줄만 증분으로 고쳤을 때 수동 트리거가 옛 동작으로 남을 뻔했다.
     const { runAuctionRefresh, DEFAULT_COLLECT_BUDGET_SEC } = await import('./lib/refreshAuctions.mjs')
 
-    const result = await runAuctionRefresh({
+    // 백그라운드 수집과 겹치면 서로의 저장을 덮어쓰므로 같은 실행 기록으로 막는다.
+    const result = await recordRun('auctions', ({ callsLeft }) => runAuctionRefresh({
       serviceKey: onbidKey,
-      maxCalls: url.searchParams.get('max_calls')
-        ? Math.min(1000, Math.max(1, Number(url.searchParams.get('max_calls'))))
-        : undefined,
-      // 수동 트리거도 같은 함수 안에서 도는 이상 30초 벽을 넘을 수 없다.
-      // 예전엔 기본 120초를 줬는데, 수집만 하다 30초에 잘려 저장까지 못 갔다.
+      maxCalls: callsLeft,
+      // 이 함수는 60초에 잘린다. 예전엔 기본 120초를 줬는데, 수집만 하다 저장까지 못 갔다.
       // 저장·병합 몫을 남겨 스케줄과 같은 예산을 기본으로 쓴다.
-      maxSeconds: Math.min(25, Math.max(3, Number(url.searchParams.get('max_seconds') || DEFAULT_COLLECT_BUDGET_SEC))),
+      maxSeconds: num('max_seconds', DEFAULT_COLLECT_BUDGET_SEC, 3, 25),
       // ?full=1 이면 증분 가능해도 전량으로 훑는다. 인덱스가 어긋났을 때 쓴다.
       forceFull: url.searchParams.get('full') === '1',
       log: (m) => console.log('[refresh-now:auctions]', m),
-    })
+    }), num('max_calls', 400, 1, 1000))
 
     return json({ target: 'auctions', ...result }, result.ok ? 200 : 502)
   }
 
   if (url.searchParams.get('reconcile') === '1') {
+    if (isRunning(await readRunState('trades'))) {
+      return json({ ok: false, detail: '수집이 진행 중입니다. 끝난 뒤 다시 시도하세요.' }, 409)
+    }
     const { items, found, missing } = await reconcileFromShards(ALL_SGG)
     if (items.length === 0) return json({ ok: false, detail: '복구할 샤드가 없습니다.' }, 404)
     // 복구는 "샤드 파일이 진실"이라는 전제로 index를 다시 쓰는 작업이라
@@ -84,6 +80,7 @@ export default async (req) => {
         last_update: new Date().toISOString(),
         source: prevIdx?.source || 'molit',
         months: prevIdx?.months || [],
+        sgg_progress: progressFrom(prevIdx),
         stats: { ...(prevIdx?.stats || {}), reconciled_at: new Date().toISOString() },
       },
       { force: true }
@@ -94,45 +91,20 @@ export default async (req) => {
   const serviceKey = process.env.MOLIT_API_KEY || ''
   if (!serviceKey) return json({ detail: 'MOLIT_API_KEY가 설정되지 않았습니다.' }, 503)
 
-  const months = Math.min(12, Math.max(1, Number(url.searchParams.get('months') || 3)))
-  const maxCalls = Math.min(1000, Math.max(1, Number(url.searchParams.get('max_calls') || 900)))
   const sidoParam = url.searchParams.get('sido')
-  const sidoFilter = sidoParam ? sidoParam.split(',').map((s) => s.trim()).filter(Boolean) : undefined
 
-  const { payload, errors, fatal } = await collectTrades({
+  const result = await recordRun('trades', ({ callsLeft }) => runTradeRefresh({
     serviceKey,
-    months,
-    maxCalls,
-    sidoFilter,
-    onProgress: (m) => console.log('[refresh-now]', m),
-  })
+    // 안 주면 지역마다 마지막 수집 이후를 채운다.
+    months: url.searchParams.get('months') ? num('months', 3, 1, 12) : undefined,
+    maxCalls: callsLeft,
+    // 병합·저장 몫을 남겨 60초 안에 끝나게 한다.
+    maxSeconds: num('max_seconds', 20, 3, 25),
+    sidoFilter: sidoParam ? sidoParam.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+    log: (m) => console.log('[refresh-now]', m),
+  }), num('max_calls', 900, 1, 1000))
 
-  if (fatal) return json({ ok: false, fatal, errors: errors.slice(0, 5) }, 502)
-  if (payload.items.length === 0) {
-    return json({ ok: false, detail: '수집 0건 — 기존 데이터를 유지합니다.', errors: errors.slice(0, 5) }, 502)
-  }
-
-  // 범위를 좁혀 호출했을 때(?sido=서울 등) 나머지 지역이 index에서 사라지지 않도록
-  // 기존 저장분과 병합한 뒤 저장한다.
-  const finalPayload = await mergeWithStored(payload, (m) => console.log('[refresh-now]', m), ALL_SGG)
-  if (!finalPayload) {
-    // 기존 데이터를 온전히 읽지 못했다 — 이번 수집분을 버려서라도 기존 데이터를 지키지 않는다.
-    // 여기서 그냥 저장했다면 방금 못 읽은 지역들이 index에서 통째로 사라졌을 것이다.
-    return json(
-      { ok: false, reason: 'merge_check_failed', detail: '기존 데이터를 온전히 읽지 못해 저장을 건너뛰었습니다. 다시 시도해주세요.' },
-      503
-    )
-  }
-  await writeShardsToStore(getStore('trades'), finalPayload)
-
-  return json({
-    ok: true,
-    ...payload.stats,
-    last_update: payload.last_update,
-    months: payload.months,
-    sample: payload.items.slice(0, 3),
-    errors: errors.slice(0, 5),
-  })
+  return json(result, result.ok ? 200 : 502)
 }
 
 export const config = {

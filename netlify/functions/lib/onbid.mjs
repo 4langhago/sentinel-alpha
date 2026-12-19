@@ -237,7 +237,16 @@ export async function fetchAuctionPage({
   const xml = await res.text()
 
   const err = readError(xml)
+  // "조회 결과 없음"은 오류가 아니라 0건이다. 변동이 드문 재산유형의 증분에서 나올 수 있다.
+  if (/NO_?DATA/i.test(err || '')) return { items: [], total: 0 }
   if (err) throw new Error(err)
+  // 5xx나 점검 안내 HTML에는 물건도 오류 코드도 없다. 걸러내지 않으면 "물건 0건"으로
+  // 읽혀, 못 본 뒤쪽 페이지를 다 본 것으로 기록하게 된다.
+  if (!res.ok) throw new Error(`data.go.kr HTTP ${res.status}`)
+  const isEmptyOk = /<resultCode>\s*0+\s*<\/resultCode>/.test(xml) && !xml.includes('<item>')
+  if (!pick(xml, 'totalCount') && !isEmptyOk) {
+    throw new Error('data.go.kr 응답 형식이 올바르지 않습니다(totalCount 없음)')
+  }
 
   const items = []
   for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {

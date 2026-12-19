@@ -18,8 +18,10 @@
 //   auction/sgg/{코드}.json     시군구별 전체
 
 import { isSafeShardKey } from './shardKey.mjs'
+import { mapLimit } from './mapLimit.mjs'
 
 const PREFIX = 'auction'
+export { PREFIX as AUCTION_PREFIX }
 
 /**
  * 물건의 실제 상태를 계산한다.
@@ -272,7 +274,7 @@ export function buildAuctionShards(payload) {
        * 재산유형별 워터마크. 한 실행이 한 종류만 처리하므로(함수 시간 제한),
        * 종류마다 "어디까지 봤는지"를 따로 남겨야 다음 실행이 이어받을 수 있다.
        */
-      division_watermarks: payload.division_watermarks || {},
+      division_watermarks: payload.division_watermarks,
       /**
        * 재산유형별 이어받기 페이지. 한 창을 한 번에 못 끝냈을 때 어디서 끊겼는지.
        * 이게 없으면 그 재산유형은 1페이지만 무한 반복해 뒤쪽이 갱신되지 않는다.
@@ -328,6 +330,8 @@ export async function readAuctionShard(key, { requireExists = false } = {}) {
         break
       } catch (e) {
         lastErr = e
+        // 간격 없이 세 번 연달아 부르면 같은 순간의 장애에 모두 걸린다.
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 200 * 2 ** attempt))
       }
     }
     if (lastErr && requireExists) throw new Error(`공매 샤드 읽기 실패(${key}): ${lastErr.message}`)
@@ -357,26 +361,27 @@ export async function readAuctionShard(key, { requireExists = false } = {}) {
   }
 }
 
-export const readAuctionIndex = () => readAuctionShard(`${PREFIX}/index.json`)
+export const readAuctionIndex = (opts) => readAuctionShard(`${PREFIX}/index.json`, opts)
 
 /** 저장된 전체 물건을 시군구 샤드에서 복원한다. 시군구 샤드는 잘리지 않는다. */
 export async function readAllAuctions({ allowIncomplete = false } = {}) {
-  const idx = await readAuctionShard(`${PREFIX}/index.json`)
+  const idx = await readAuctionShard(`${PREFIX}/index.json`, { requireExists: true })
   if (!idx?.sgg) return []
-  const all = []
-  for (const code of Object.keys(idx.sgg)) {
+  // 샤드 290여 개를 하나씩 읽으면 물건이 늘수록 느려져 함수 시간 제한에 걸린다.
+  const lists = await mapLimit(Object.keys(idx.sgg), 16, async (code) => {
     const shard = await readAuctionShard(`${PREFIX}/sgg/${code}.json`, { requireExists: true })
     if (!shard?.items) throw new Error(`공매 시군구 샤드 누락: ${PREFIX}/sgg/${code}.json`)
-    all.push(...shard.items)
-  }
+    return shard.items
+  })
+  const all = lists.flat()
   // 시군구 코드가 없는 물건은 시군구 샤드에 없다. 전용 샤드에서 통째로 되찾는다.
   // 이 샤드가 아직 없는(옛 데이터) 경우에만 recent.json으로 부분 복구한다 —
   // recent는 3,000건으로 잘려 있어 완전하지 않으므로 폴백일 뿐이다.
-  const orphan = await readAuctionShard(`${PREFIX}/orphan.json`)
+  const orphan = await readAuctionShard(`${PREFIX}/orphan.json`, { requireExists: true })
   if (orphan?.items) {
-    all.push(...orphan.items)
+    for (const it of orphan.items) all.push(it)
   } else {
-    const recent = await readAuctionShard(`${PREFIX}/recent.json`)
+    const recent = await readAuctionShard(`${PREFIX}/recent.json`, { requireExists: true })
     for (const it of recent?.items || []) if (!it.sgg_code) all.push(it)
   }
 
@@ -506,7 +511,7 @@ export async function writeAuctionShardsToStore(
   // 48부터는 개선폭이 줄고 한도에 걸릴 위험이 커져 24를 기본으로 둔다.
   { force = false, touchedSggCodes = null, touchedSidos = null, touchedOrphan = null, concurrency = 24 } = {}
 ) {
-  const prev = await readAuctionShard(`${PREFIX}/index.json`)
+  const prev = await readAuctionShard(`${PREFIX}/index.json`, { requireExists: true })
   const prevTotal = prev?.total_items || 0
   if (prevTotal > payload.items.length && !force) {
     throw new Error(

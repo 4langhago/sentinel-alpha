@@ -13,6 +13,11 @@
 // 조회는 Netlify Blobs를 먼저 보고, 없으면 로컬 수집 파일로 폴백한다.
 
 import { isSafeShardKey } from './shardKey.mjs'
+import { mapLimit } from './mapLimit.mjs'
+import { findSggByCode } from './regionCodes.mjs'
+
+/** Blobs 동시 읽기·쓰기 수. 샤드 100여 개를 하나씩 처리하면 그것만으로 수십 초가 걸린다. */
+const BLOB_CONCURRENCY = 16
 
 /** 시도 샤드에 담을 최신 거래 수 (약 2MB) */
 export const SIDO_SHARD_LIMIT = 4000
@@ -140,12 +145,18 @@ export function computeStats(items, dealType = 'TRADE') {
 
 const byDateDesc = (a, b) => b.deal_date.localeCompare(a.deal_date)
 
+/** 지역 이름은 코드표를 따른다. 코드표의 이름을 고치면 이미 저장된 거래에도 반영된다. */
+const withRegionName = (it) => {
+  const s = findSggByCode(it.sgg_code)
+  return !s || s.name === it.region_name ? it : { ...it, sido: s.sido, sgg: s.sgg, region_name: s.name }
+}
+
 /**
  * 수집 payload를 조회용 샤드 묶음으로 변환한다.
  * @returns {{ key: string, value: object }[]} 저장할 키/값 목록
  */
 export function buildShards(payload) {
-  const items = [...payload.items].sort(byDateDesc)
+  const items = payload.items.map(withRegionName).sort(byDateDesc)
 
   const bySgg = new Map()
   const bySido = new Map()
@@ -244,6 +255,8 @@ export function buildShards(payload) {
       type_shard_limit: TYPE_SHARD_LIMIT,
       /** 종목별 전체 보유 건수. 화면이 "이 종목 N건 중 일부만 검색했다"를 말할 때 쓴다. */
       type_totals: typeTotals,
+      /** 시군구별 수집 진행 기록 (progressFrom 참고) */
+      sgg_progress: payload.sgg_progress,
     },
   })
 
@@ -289,6 +302,8 @@ export async function readShard(key, { requireExists = false } = {}) {
         break
       } catch (e) {
         lastErr = e
+        // 간격 없이 세 번 연달아 부르면 같은 순간의 장애에 모두 걸린다.
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 200 * 2 ** attempt))
       }
     }
     if (lastErr && requireExists) {
@@ -319,15 +334,29 @@ export async function readShard(key, { requireExists = false } = {}) {
  * (readShard의 requireExists 옵션으로 이 실패/누락을 구분한다.)
  */
 export async function readAllItems() {
-  const idx = await readShard('index.json')
+  const idx = await readShard('index.json', { requireExists: true })
   if (!idx?.sgg) return []
-  const all = []
-  for (const code of Object.keys(idx.sgg)) {
+  const lists = await mapLimit(Object.keys(idx.sgg), BLOB_CONCURRENCY, async (code) => {
     const shard = await readShard(`sgg/${code}.json`, { requireExists: true })
     if (!shard?.items) throw new Error(`시군구 샤드 누락: sgg/${code}.json`)
-    all.push(...shard.items)
-  }
-  return all
+    return shard.items
+  })
+  return lists.flat()
+}
+
+/**
+ * 시군구별 수집 진행 기록을 꺼낸다.
+ *   done  마지막으로 빠짐없이 다 받은 시각. 어느 달부터 다시 받을지를 정한다.
+ *   tried 마지막으로 시도한 시각. 다음 차례를 정한다.
+ *
+ * 이 기록이 없던 시절의 인덱스라면, 갖고 있는 시군구 모두를 인덱스의 마지막 갱신
+ * 시각으로 본다. 그래야 중단 이후 빈 달을 monthsToCover가 거슬러 채운다.
+ * 인덱스에 없는 시군구는 빠지며, "한 번도 안 받은 곳"으로 맨 먼저 수집된다.
+ */
+export function progressFrom(index) {
+  if (index?.sgg_progress) return { ...index.sgg_progress }
+  const at = index?.last_update
+  return Object.fromEntries(Object.keys(index?.sgg || {}).map((code) => [code, { done: at, tried: at }]))
 }
 
 /** id 기준으로 두 목록을 병합한다. 새 데이터가 기존 것을 덮어쓴다. */
@@ -353,47 +382,51 @@ export function mergeItems(existing, incoming) {
  */
 export async function mergeWithStored(payload, log = () => {}, allCodes = null) {
   let existing
+  let reclaimed = false
   try {
     existing = await readAllItems()
-  } catch (e) {
-    log(`기존 데이터를 온전히 읽지 못해 이번 저장을 건너뜁니다(기존 데이터 보존): ${e.message}`)
-    return null
-  }
 
-  // index.json에 등록되지 않은 채 남아 있는 샤드(고아)를 함께 되찾는다.
-  // readAllItems는 index에 적힌 시군구만 읽으므로, index가 한 번 불완전하게
-  // 덮여 쓰이면 그 지역은 이후 모든 병합에서 빠져 유실이 영구화된다.
-  // 실제로 이 구조 때문에 부산·대구·인천·울산과 경기 대부분(91,394건)이
-  // 파일은 남은 채로 서비스에서 사라진 적이 있다.
-  if (allCodes) {
-    const idx = await readShard('index.json')
-    const registered = new Set(Object.keys(idx?.sgg || {}))
-    const orphanCodes = allCodes.filter(({ code }) => !registered.has(code))
-    if (orphanCodes.length > 0) {
+    // index.json에 등록되지 않은 채 남아 있는 샤드(고아)를 함께 되찾는다.
+    // readAllItems는 index에 적힌 시군구만 읽으므로, index가 한 번 불완전하게
+    // 덮여 쓰이면 그 지역은 이후 모든 병합에서 빠져 유실이 영구화된다.
+    // 실제로 이 구조 때문에 부산·대구·인천·울산과 경기 대부분(91,394건)이
+    // 파일은 남은 채로 서비스에서 사라진 적이 있다.
+    if (allCodes) {
+      const idx = await readShard('index.json', { requireExists: true })
+      const registered = new Set(Object.keys(idx?.sgg || {}))
+      const orphanCodes = allCodes.filter(({ code }) => !registered.has(code))
       const { items: orphans, found } = await reconcileFromShards(orphanCodes)
       if (orphans.length > 0) {
         log(`index에 없던 시군구 ${found.length}개에서 ${orphans.length.toLocaleString()}건을 되찾았습니다`)
         existing = mergeItems(existing, orphans)
+        reclaimed = true
       }
     }
+  } catch (e) {
+    log(`기존 데이터를 온전히 읽지 못해 이번 저장을 건너뜁니다(기존 데이터 보존): ${e.message}`)
+    return null
   }
   if (existing.length === 0) return payload
   const merged = mergeItems(existing, payload.items)
   log(`기존 ${existing.length}건과 병합 → ${merged.length}건 (신규 ${merged.length - existing.length}건)`)
-  return { ...payload, items: merged }
+  return { ...payload, items: merged, reclaimed }
 }
 
 /**
  * 샤드를 Blobs에 저장한다.
  * index.json은 나머지가 모두 올라간 뒤 마지막에 써서, 샤드가 다 올라가기 전의
  * index를 읽고 빈 결과를 내는 일이 없게 한다.
+ *
+ * touched를 주면 바뀐 지역의 샤드만 쓴다. 전체는 150MB라 매번 다 쓰는 것은 낭비다.
+ * 전국 샤드(recent·type·complex-index·index)는 항상 다시 쓴다.
+ * @param {{sggCodes: Set<string>, sidos: Set<string>}|null} [opts.touched] null이면 전부 쓴다
  * @returns {Promise<number>} 저장한 샤드 개수
  */
-export async function writeShardsToStore(store, payload, { force = false } = {}) {
+export async function writeShardsToStore(store, payload, { force = false, touched = null } = {}) {
   // 이번 저장이 기존보다 데이터를 줄이면 막는다. 유실은 조용히 일어나고
   // (샤드 파일은 남고 index만 작아진다) 스스로 복구되지 않으므로,
   // 되돌리기 어려운 쪽을 기본으로 거부한다.
-  const prev = await readShard('index.json')
+  const prev = await readShard('index.json', { requireExists: true })
   const prevTotal = prev?.total_items || 0
   if (prevTotal > payload.items.length && !force) {
     throw new Error(
@@ -403,12 +436,19 @@ export async function writeShardsToStore(store, payload, { force = false } = {})
   }
   const shards = buildShards(payload)
   const indexShard = shards.find((s) => s.key === 'index.json')
-  for (const { key, value } of shards) {
-    if (key === 'index.json') continue
-    await store.setJSON(key, value)
-  }
+  const targets = shards.filter((s) => s !== indexShard && (!touched || isTouched(s.key, touched)))
+  await mapLimit(targets, BLOB_CONCURRENCY, ({ key, value }) => store.setJSON(key, value))
   await store.setJSON('index.json', indexShard.value)
-  return shards.length
+  return targets.length + 1
+}
+
+/** 이번에 바뀐 지역의 샤드인가. 지역에 묶이지 않은 전국 샤드는 항상 참이다. */
+function isTouched(key, { sggCodes, sidos }) {
+  const [, dir, name] = key.match(/^(sgg|sido|type)\/(.+)\.json$/) || []
+  if (dir === 'sgg') return sggCodes.has(name)
+  if (dir === 'sido') return sidos.has(name)
+  if (dir === 'type' && name.includes('-')) return sidos.has(name.slice(name.indexOf('-') + 1))
+  return true
 }
 
 /**
@@ -422,10 +462,13 @@ export async function reconcileFromShards(allCodes) {
   const all = []
   const found = []
   const missing = []
-  for (const { code } of allCodes) {
-    const shard = await readShard(`sgg/${code}.json`)
+  const shards = await mapLimit(allCodes, BLOB_CONCURRENCY, ({ code }) =>
+    readShard(`sgg/${code}.json`, { requireExists: true })
+  )
+  for (const [i, { code }] of allCodes.entries()) {
+    const shard = shards[i]
     if (shard?.items?.length) {
-      all.push(...shard.items)
+      for (const it of shard.items) all.push(it)
       found.push(code)
     } else {
       missing.push(code)

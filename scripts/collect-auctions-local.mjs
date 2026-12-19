@@ -21,6 +21,8 @@ import {
   readAuctionShard,
   mergeAuctionsWithStored,
 } from '../netlify/functions/lib/auctionStorage.mjs'
+import { marksFrom } from '../netlify/functions/lib/refreshAuctions.mjs'
+import { PROPERTY_DIVISIONS } from '../netlify/functions/lib/onbidCodes.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
@@ -99,7 +101,8 @@ const main = async () => {
       (Number.isFinite(maxItems) ? `, 최대 ${maxItems}건` : '')
   )
 
-  const { payload, seenIds, seenAt, errors, fatal } = await collectAuctions({
+  const prevIndex = await readAuctionShard('auction/index.json')
+  const { payload, seenIds, seenAt, errors, fatal, incomplete } = await collectAuctions({
     serviceKey,
     divisions,
     sidoFilter,
@@ -148,7 +151,16 @@ const main = async () => {
   )
   if (!finalPayload) return fail('', '기존 데이터 확인에 실패해 저장을 건너뜁니다.')
 
-  await saveShards(finalPayload, { force: args.includes('--force') })
+  // 어디까지 봤는지를 정직하게 남긴다. 일부만 받은 결과를 "전부 최신"으로 남긴 채
+  // 올리면, 스케줄 수집이 그 시각 이전에 바뀐 물건을 다시 보지 않는다.
+  const marks = marksFrom(prevIndex)
+  if (!incomplete && !sidoFilter) {
+    for (const code of divisions || PROPERTY_DIVISIONS.map((d) => d.code)) marks[code] = seenAt
+  } else {
+    console.log('  일부만 받아 수집 완료 시각은 그대로 둡니다.')
+  }
+
+  await saveShards({ ...finalPayload, division_watermarks: marks }, { force: args.includes('--force') })
 }
 
 main()

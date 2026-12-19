@@ -37,7 +37,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const isFatal = (msg) =>
   /등록되지 않은|SERVICE_KEY|활용기간|DEADLINE|SERVICE_ACCESS_DENIED|PERMISSION_DENIED|LIMITED_NUMBER/i.test(
     msg
-  )
+  ) && !/PER_SECOND/i.test(msg) // 초당 한도는 잠시 뒤 다시 하면 된다
 
 /**
  * 전국 공매 물건을 수집한다.
@@ -67,6 +67,11 @@ export async function collectAuctions({
    * 2페이지 필요한데 예산 10초로는 1페이지에서 끊겼다).
    */
   startPage = 1,
+  /**
+   * 지난 실행이 본 전체 건수. 그사이 앞쪽 물건이 끝나 목록이 줄었으면 뒤쪽이 앞으로
+   * 당겨져 있으므로, 줄어든 만큼 페이지를 되돌려 잇는다.
+   */
+  startTotal = 0,
   onProgress = () => {},
 } = {}) {
   const startedAt = Date.now()
@@ -79,8 +84,19 @@ export async function collectAuctions({
   let calls = 0
   let fatal = null
   let timedOut = false
-  /** 시간 예산에 걸려 끊긴 지점. 다음 실행이 여기서부터 잇는다. */
+  /**
+   * 끝까지 훑지 못했는지. 시간 예산뿐 아니라 페이지 오류·호출 예산 소진도 포함한다.
+   * 예전에는 시간 초과만 "미완주"로 봐서, 페이지 오류로 뒤쪽을 포기한 실행도
+   * 워터마크를 전진시켰다 — 못 본 물건이 다시는 조회되지 않았다.
+   */
+  let incomplete = false
+  /** 끊긴 지점. 다음 실행이 여기서부터 잇는다. */
   let resumePage = 1
+  let lastTotal = startTotal
+  const stopAt = (pageNo) => {
+    incomplete = true
+    resumePage = pageNo
+  }
   const elapsedSec = () => (Date.now() - startedAt) / 1000
 
   // 시도를 주면 (재산유형 × 시도)로 쪼갠다. 압류재산 하나가 5만 건이라 한 번에 훑으면
@@ -94,13 +110,15 @@ export async function collectAuctions({
       const label = sido ? `${divLabel}/${sido}` : divLabel
       let pageNo = startPage
       let total = null
+      /** 끝까지 본 것이 확인됐는지. 어떤 이유로 나왔든 확인이 안 됐으면 미완주다. */
+      let finished = false
 
       while (calls < maxCalls && byId.size < maxItems) {
         // 시간 예산 초과. Netlify 함수는 무한정 돌 수 없어, 남은 구간을 포기하고
         // 지금까지 모은 것만 저장한다. 병합 저장이라 다음 실행이 이어받는다.
         if (elapsedSec() > maxSeconds) {
           timedOut = true
-          resumePage = pageNo
+          stopAt(pageNo)
           errors.push(
             `${label} p${pageNo}: 시간 예산(${maxSeconds}초) 초과로 중단 — 다음 실행이 이 페이지부터 잇습니다`
           )
@@ -136,6 +154,7 @@ export async function collectAuctions({
           errors.push(`${label} p${pageNo}: ${lastErr.message}`)
           if (isFatal(lastErr.message)) {
             fatal = lastErr.message
+            stopAt(pageNo)
             break outer
           }
           // 두 번 다 실패했으면 이 구간만 포기하고 다음으로 넘어간다.
@@ -143,22 +162,48 @@ export async function collectAuctions({
         }
         if (!page) break
 
-        if (total === null) {
-          total = page.total
+        // 전량을 이어받는데 갑자기 0건이면 다 끝난 게 아니라 응답이 이상한 것이다.
+        if (page.total === 0 && startTotal > 0 && !modifiedFrom) {
+          errors.push(`${label} p${pageNo}: 전체 0건 응답 (지난번 ${startTotal}건)`)
+          break
+        }
+        const isFirst = total === null
+        // 훑는 동안에도 목록은 줄고 늘어난다. 끝 판정은 최신 건수로 한다.
+        if (isFirst || page.total > 0) total = page.total
+        lastTotal = total
+        if (isFirst) {
+          const shrunk = Math.ceil((startTotal - total) / ROWS_PER_PAGE)
+          if (pageNo > 1 && shrunk > 0) {
+            pageNo = Math.max(1, pageNo - shrunk)
+            onProgress(`${label}: 목록이 ${startTotal - total}건 줄어 p${pageNo}로 되돌립니다`)
+            continue
+          }
           if (total > 0) onProgress(`${label}: 전체 ${total.toLocaleString()}건`)
         }
-        if (page.items.length === 0) break
+        if (page.items.length === 0) {
+          // 아직 남은 물건이 있는데 빈 페이지가 왔다면 끝이 아니라 응답 이상이다.
+          if ((pageNo - 1) * ROWS_PER_PAGE >= total) finished = true
+          else errors.push(`${label} p${pageNo}: 빈 응답 (전체 ${total}건)`)
+          break
+        }
 
         for (const it of page.items) byId.set(it.id, it)
 
-        if (pageNo * ROWS_PER_PAGE >= total) break
+        if (pageNo * ROWS_PER_PAGE >= total) {
+          finished = true
+          break
+        }
         pageNo++
         // 초당 호출 한도(코드 23)에 걸리지 않도록 최소한의 간격을 둔다.
         await sleep(120)
       }
 
-      onProgress(`${label} 완료 — 누적 ${byId.size.toLocaleString()}건 (호출 ${calls}회)`)
-      if (calls >= maxCalls) {
+      if (!finished) stopAt(pageNo)
+      onProgress(`${label} ${finished ? '완료' : `p${pageNo}에서 중단`} — 누적 ${byId.size.toLocaleString()}건 (호출 ${calls}회)`)
+      const isLast = prptDivCd === divisions[divisions.length - 1] && sido === sidos[sidos.length - 1]
+      if (calls >= maxCalls && !isLast) {
+        // 아직 시작도 못 한 구간이 있다. 이번 구간을 마쳤더라도 완주가 아니다.
+        if (!incomplete) stopAt(1)
         onProgress(`호출 예산(${maxCalls}회) 소진 — 남은 구간은 다음 실행에서 이어받습니다.`)
         break outer
       }
@@ -184,12 +229,16 @@ export async function collectAuctions({
     seenAt,
     errors,
     fatal,
-    /** 시간 예산에 걸려 남은 구간을 포기했는지. 워터마크 전진 여부를 가른다. */
+    /** 시간 예산에 걸려 남은 구간을 포기했는지. */
     timedOut,
+    /** 이유와 무관하게 끝까지 못 훑었는지. 워터마크 전진 여부를 가른다. */
+    incomplete,
     /**
      * 다음 실행이 이어받을 페이지. 완주했으면 1이다(다음엔 새 창을 처음부터 훑는다).
      * 이 값이 없으면 한 창을 한 번에 못 끝내는 재산유형은 1페이지만 무한 반복한다.
      */
-    resumePage: timedOut ? resumePage : 1,
+    resumePage: incomplete ? resumePage : 1,
+    /** 이번에 본 전체 건수. 이어받을 때 startTotal로 돌려준다. */
+    total: lastTotal,
   }
 }

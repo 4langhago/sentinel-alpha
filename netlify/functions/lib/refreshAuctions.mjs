@@ -4,9 +4,8 @@
 // 조용히 옛 동작으로 남았다(수동 트리거는 전량 수집을 하고 있었다).
 //
 // ── 왜 증분인가 ──────────────────────────────────────────────
-// 전량 수집은 143회 호출·25분이 걸린다. Netlify 함수는 그렇게 오래 돌 수 없어
-// 예전 구조(매 실행 전량)는 한 번도 완주하지 못했다 — 배포해두고도 데이터가
-// 갱신되지 않아, 신선도 임계(7일)를 넘기면 화면이 조용히 샘플로 바뀌었다.
+// 전량 수집은 143회 호출·25분이 걸린다. 매 실행 전량을 받던 예전 구조는 한 번도
+// 완주하지 못해, 배포해두고도 데이터가 갱신되지 않았다.
 //
 // API의 mdfcnYmdStart/End(최종수정일 범위)로 바뀐 물건만 받으면 회당 7회 호출·
 // 20초면 끝난다. 실측(2026-09-04, 압류재산): 전체 54,849건 중 최근 1일 수정분 137건.
@@ -14,20 +13,25 @@
 // ── 중간에 잘려도 안전한가 ────────────────────────────────────
 //   1. 시간 예산. 넘으면 수집을 멈추고 지금까지 것만 저장한다.
 //   2. 병합 저장. 이번에 못 받은 물건은 기존 값이 그대로 남는다.
-//   3. 워터마크. 완주한 실행만 "여기까지 봤다"를 전진시킨다. 잘린 실행은
-//      워터마크를 그대로 두어, 다음 실행이 같은 구간을 다시 훑는다.
+//   3. 워터마크. 끝까지 훑은 뒤에만 "여기까지 봤다"를 전진시킨다. 잘린 실행은
+//      커서(어느 페이지까지 봤는지)만 남기고, 다음 실행이 거기서 잇는다.
+//   4. 전량도 커서로 잇는다. 예전에는 14일 넘게 멈추면 전량 모드가 되는데 전량은
+//      매번 1페이지부터 다시 시작해, 한 번에 못 끝내면 영원히 복구되지 않았다
+//      (2026-10-23부터 실제로 멈춰 있었다).
 import { getStore } from '@netlify/blobs'
 import { collectAuctions } from './collectAuctions.mjs'
-import { mergeAuctionsWithStored, writeAuctionShardsToStore, readAuctionIndex } from './auctionStorage.mjs'
+import {
+  AUCTION_PREFIX,
+  mergeAuctionsWithStored,
+  writeAuctionShardsToStore,
+  readAuctionIndex,
+} from './auctionStorage.mjs'
 import { PROPERTY_DIVISIONS } from './onbidCodes.mjs'
 import { toYmd } from './onbid.mjs'
 
 /**
- * 수집에 쓸 기본 시간 예산(초).
- *
- * 실측(2026-09-04): Netlify 동기 함수는 **약 26초**에 잘린다. 수집 20초로 잡았더니
- * 병합·저장까지 못 가서 아무것도 저장되지 않았다. 저장(샤드 수십 개)과 병합에
- * 필요한 몫을 남겨 10초로 둔다.
+ * 수집에 쓸 기본 시간 예산(초). 수동 트리거(동기 함수)용으로, 뒤이은 병합·저장
+ * 몫을 남긴 값이다. 스케줄 수집은 백그라운드 함수라 훨씬 큰 예산을 직접 넘긴다.
  */
 export const DEFAULT_COLLECT_BUDGET_SEC = Number(process.env.AUCTION_COLLECT_BUDGET_SEC || 10)
 
@@ -62,12 +66,49 @@ const MAX_INCREMENTAL_GAP_DAYS = 14
 const ROTATION = PROPERTY_DIVISIONS.map((d) => d.code)
 
 /**
+ * 이어받을 때 겹쳐 볼 최대 페이지 수(5,000건). 같은 유형의 다음 차례는 12시간쯤 뒤라
+ * 그사이 앞쪽 물건이 빠지면 뒤쪽이 앞으로 당겨진다. 빠진 만큼 새 물건이 들어오면 전체
+ * 건수로는 알 수 없으므로 넉넉히 겹친다.
+ */
+const RESUME_OVERLAP_PAGES = 10
+
+/**
+ * 이번에 처리할 재산유형을 고른다.
+ *
+ * 마지막으로 **시도한** 지 가장 오래된 것부터다. 성공 시각(워터마크)으로 고르면
+ * 계속 실패하거나 못 끝내는 한 종류가 매번 뽑혀 나머지 셋의 갱신을 막는다.
+ * 시도 기록이 같으면(처음이면) 워터마크가 오래된 쪽이 먼저다.
+ */
+export function pickDivision(marks = {}, attempts = {}) {
+  const at = (map, code) => Date.parse(map[code] || '') || 0
+  return [...ROTATION].sort((a, b) => at(attempts, a) - at(attempts, b) || at(marks, a) - at(marks, b))[0]
+}
+
+/**
+ * 재산유형별 워터마크. 유형별 기록이 없는 인덱스(로컬 전량 수집 직후)는 네 종류를
+ * 함께 받은 것이므로 같은 시각으로 채운다. 일부만 없다면 그 유형은 받은 적이 없다.
+ */
+export const marksFrom = (index) => {
+  if (index?.division_watermarks || !index?.total_items) return { ...index?.division_watermarks }
+  return Object.fromEntries(ROTATION.map((c) => [c, index.incremental_watermark || index.last_update]))
+}
+
+/**
+ * 전체 워터마크는 "가장 뒤처진 종류"를 따른다. 이 값이 신선도 판정의 기준이므로,
+ * 한 종류만 최신이어도 전체가 최신인 척하면 안 된다.
+ */
+const oldestMark = (marks, fallback) =>
+  ROTATION.every((c) => marks[c]) ? ROTATION.map((c) => marks[c]).sort()[0] : fallback
+
+/**
  * @param {object} opts
  * @param {string} opts.serviceKey ONBID_API_KEY
  * @param {number} [opts.maxCalls]
  * @param {number} [opts.maxSeconds]
  * @param {boolean} [opts.forceFull] 증분 가능해도 전량으로 돌린다(수동 복구용)
  * @param {string|null} [opts.divisionOverride] 특정 재산유형만 처리(순환 무시)
+ * @param {Record<string, string>} [opts.attempts] 재산유형별 마지막 시도 시각 (pickDivision 참고)
+ * @param {(division: string) => Promise<void>} [opts.onStart] 수집 직전에 불린다. 시도 기록용.
  * @param {(msg: string) => void} [opts.log]
  */
 export async function runAuctionRefresh({
@@ -76,23 +117,31 @@ export async function runAuctionRefresh({
   maxSeconds = DEFAULT_COLLECT_BUDGET_SEC,
   forceFull = false,
   divisionOverride = null,
+  attempts = {},
+  onStart = async () => {},
   log = () => {},
 } = {}) {
   // 저장된 인덱스가 있고 충분히 최근이면 증분으로 간다. 스토어가 비어 있으면
   // 증분 결과(수백 건)가 전체로 굳어버리므로 반드시 전량이어야 한다.
-  const index = await readAuctionIndex().catch(() => null)
-  const marks = { ...(index?.division_watermarks || {}) }
+  //
+  // 읽기 실패를 "없음"으로 치면 안 된다. 다른 재산유형의 워터마크가 빈 채로
+  // 덮여 쓰이므로, 실패하면 던져서 이번 실행을 접는다.
+  const index = await readAuctionIndex({ requireExists: true })
+  const marks = marksFrom(index)
 
-  // 이번에 처리할 재산유형: 워터마크가 가장 오래된(또는 없는) 것을 고른다.
-  // 단순 순번 대신 이 방식을 쓰는 이유는, 한 종류가 계속 실패해도 나머지가
-  // 순번에 막히지 않고 각자 자기 주기로 갱신되기 때문이다.
-  const staleness = (code) => (marks[code] ? new Date(marks[code]).getTime() : 0)
-  const division = divisionOverride || [...ROTATION].sort((a, b) => staleness(a) - staleness(b))[0]
+  const division = divisionOverride || pickDivision(marks, attempts)
+  await onStart(division)
   const divLabel = PROPERTY_DIVISIONS.find((d) => d.code === division)?.label || division
 
-  const mark = marks[division] || index?.incremental_watermark || index?.last_update || null
+  const mark = marks[division] || null
   const gapDays = mark ? (Date.now() - new Date(mark).getTime()) / 86400000 : Infinity
-  const incremental = !forceFull && Boolean(index?.total_items) && gapDays <= MAX_INCREMENTAL_GAP_DAYS
+  const cursors = { ...(index?.division_cursors || {}) }
+  // 예전 형식의 커서(페이지 번호만)는 언제 훑기 시작했는지 알 수 없어 쓰지 않는다.
+  const saved = !forceFull && cursors[division]?.page ? cursors[division] : null
+  // 전량을 훑던 중이었다면 끝날 때까지 전량으로 잇는다.
+  const incremental =
+    !forceFull && saved?.mode !== 'full' && Boolean(index?.total_items) && gapDays <= MAX_INCREMENTAL_GAP_DAYS
+  const mode = incremental ? 'incremental' : 'full'
 
   const modifiedFrom = incremental
     ? toYmd(new Date(new Date(mark).getTime() - OVERLAP_DAYS * 86400000))
@@ -104,53 +153,88 @@ export async function runAuctionRefresh({
       : `전량 수집 [${divLabel}] — ${forceFull ? '강제 전량' : index?.total_items ? `공백 ${gapDays.toFixed(1)}일로 증분 불가` : '저장된 데이터 없음'}`
   )
 
-  // 지난 실행이 이 재산유형의 중간에서 끊겼다면 그 페이지부터 잇는다.
-  const cursors = { ...(index?.division_cursors || {}) }
-  const startPage = incremental ? cursors[division] || 1 : 1
-  if (startPage > 1) log(`  이전 실행이 p${startPage}에서 끊겨 이어받습니다.`)
+  // 지난 실행이 같은 방식으로 훑다 끊겼다면 그 페이지부터 잇는다.
+  const cursor = saved?.mode === mode ? saved : null
+  const startPage = cursor?.page || 1
+  if (startPage > 1) log(`  이전 실행에 이어 p${startPage}부터 훑습니다.`)
 
-  const { payload, seenIds, seenAt, errors, fatal, timedOut, resumePage } = await collectAuctions({
+  const { payload, seenIds, seenAt, errors, fatal, timedOut, incomplete, resumePage, total } = await collectAuctions({
     serviceKey,
     divisions: [division],
     modifiedFrom,
     maxCalls,
     maxSeconds,
     startPage,
+    startTotal: cursor?.total || 0,
     onProgress: log,
   })
 
-  // 키·활용신청·한도 문제. 재시도해도 소용없고, 이 결과로 덮어쓰면 화면이 비어버린다.
-  if (fatal) return { ok: false, fatal, errors: errors.slice(0, 5) }
+  // 워터마크는 끝까지 훑은 뒤에만, **훑기 시작한 시각**으로 전진시킨다. 여러 번에
+  // 나눠 훑었다면 끝난 시각으로 두면 안 된다 — 앞 페이지를 본 뒤 바뀐 물건을 놓친다.
+  const passStartedAt = cursor?.startedAt || seenAt
+  if (incomplete) {
+    // 겹침은 이번에 나간 거리의 절반까지만. 조금밖에 못 나간 실행도 제자리걸음하지 않는다.
+    // (목록이 줄어 되돌아간 경우에는 resumePage가 startPage보다 앞일 수 있다.)
+    const advanced = Math.max(0, resumePage - startPage)
+    const page = resumePage - Math.min(RESUME_OVERLAP_PAGES, Math.floor(advanced / 2))
+    cursors[division] = { page, mode, startedAt: passStartedAt, total }
+  } else {
+    marks[division] = passStartedAt
+    delete cursors[division]
+  }
+
+  // 저장 실패를 던지면 이번에 쓴 호출 수가 기록되지 않아 같은 날 한도를 넘길 수 있다.
+  const saveFailed = (e) => ({
+    ok: false,
+    reason: 'save_failed',
+    detail: e.message,
+    division: divLabel,
+    calls: payload.stats.calls,
+    errors: errors.slice(0, 5),
+  })
+
+  // 키·활용신청·한도 문제. 재시도해도 소용없다. 그 전에 받은 페이지가 있으면
+  // 버리지 않고 아래에서 병합해 저장한다(커서가 남아 다음에 이어받는다).
+  if (fatal && payload.items.length === 0) return { ok: false, fatal, division: divLabel, calls: payload.stats.calls, errors: errors.slice(0, 5) }
 
   if (payload.items.length === 0) {
-    // 증분에서 0건은 "바뀐 게 없다"는 정상 상태다.
-    const noChange = incremental && errors.length === 0
+    // 증분에서 0건은 "바뀐 게 없다", 이어받던 중의 0건은 "남은 게 없다"는 정상 상태다.
+    // 처음부터 훑은 전량이 0건이면 응답이 이상한 것이다.
+    const noChange = (incremental || startPage > 1) && !incomplete && errors.length === 0
+    // 확인은 했으므로 워터마크는 전진시킨다. 안 그러면 변동이 드문 유형은 공백이
+    // 쌓여 전량 모드로 넘어간다.
+    if (noChange) {
+      const saved = await getStore('auctions')
+        .setJSON(`${AUCTION_PREFIX}/index.json`, {
+          ...index,
+          division_watermarks: marks,
+          division_cursors: cursors,
+          incremental_watermark: oldestMark(marks, seenAt),
+        })
+        .catch((e) => e)
+      if (saved instanceof Error) return saveFailed(saved)
+    }
     return {
       ok: noChange,
       incremental,
       division: divLabel,
       collected: 0,
+      calls: payload.stats.calls,
       detail: noChange ? '변경된 물건이 없습니다.' : '수집 0건 — 기존 데이터를 유지합니다.',
       errors: errors.slice(0, 5),
     }
   }
 
   // 이번에 안 보인 물건은 지우지 않고 CLOSED로 남긴다(mergeAuctionsWithStored 안에서 처리).
-  const finalPayload = await mergeAuctionsWithStored(payload, seenIds, seenAt, log)
+  const finalPayload = await mergeAuctionsWithStored(payload, seenIds, seenAt, log).catch((e) => e)
+  if (finalPayload instanceof Error) return saveFailed(finalPayload)
   if (!finalPayload) {
-    return { ok: false, reason: 'merge_check_failed', detail: '기존 데이터를 온전히 읽지 못해 저장을 건너뛰었습니다.' }
-  }
-
-  // 워터마크는 **완주한 실행만** 전진시킨다. 시간 예산에 걸려 잘렸다면 그 구간을
-  // 다 보지 못한 것이므로, 다음 실행이 같은 창을 다시 훑도록 이전 값을 유지한다.
-  // 재산유형마다 따로 두어, 한 종류가 계속 잘려도 나머지는 정상 진행한다.
-  // 완주했으면 워터마크를 전진시키고 커서를 지운다(다음엔 새 창을 처음부터).
-  // 잘렸으면 워터마크는 그대로 두고 커서만 남겨, 다음 실행이 끊긴 페이지부터 잇는다.
-  if (timedOut) {
-    cursors[division] = resumePage
-  } else {
-    marks[division] = seenAt
-    delete cursors[division]
+    return {
+      ok: false,
+      reason: 'merge_check_failed',
+      detail: '기존 데이터를 온전히 읽지 못해 저장을 건너뛰었습니다.',
+      calls: payload.stats.calls,
+    }
   }
 
   const shards = await writeAuctionShardsToStore(
@@ -159,34 +243,33 @@ export async function runAuctionRefresh({
       ...finalPayload,
       division_watermarks: marks,
       division_cursors: cursors,
-      // 전체 워터마크는 "가장 뒤처진 종류"를 따른다. 이 값이 신선도 판정의
-      // 기준이므로, 한 종류만 최신이어도 전체가 최신인 척하면 안 된다.
-      incremental_watermark: ROTATION.map((c) => marks[c]).every(Boolean)
-        ? ROTATION.map((c) => marks[c]).sort()[0]
-        : seenAt,
+      incremental_watermark: oldestMark(marks, seenAt),
     },
-    // 증분일 때만 바뀐 시군구 샤드를 골라 쓴다. 전량이면 전부 다시 쓴다.
-    incremental
-      ? {
+    // 바뀐 지역의 샤드만 쓴다. 강제 전량은 어긋난 저장소를 되돌리는 용도라 전부 쓴다.
+    forceFull
+      ? {}
+      : {
           touchedSggCodes: finalPayload.touchedSggCodes,
           touchedSidos: finalPayload.touchedSidos,
           touchedOrphan: finalPayload.touchedOrphan,
         }
-      : {}
-  )
+  ).catch((e) => e)
+  if (shards instanceof Error) return saveFailed(shards)
 
   log(
     `샤드 ${shards}개 저장 — ${payload.stats.collected}건 수집 ` +
       `(호출 ${payload.stats.calls}회, 실패 ${payload.stats.errors}건, ${payload.stats.elapsed_sec}초` +
-      `${timedOut ? ', 시간 예산 초과로 중단' : ''})`
+      `${incomplete ? `, 중단 — 다음에 p${cursors[division].page}부터 이어받음` : ''})`
   )
   if (errors.length) log(`실패 예시: ${errors.slice(0, 3).join(' | ')}`)
 
   return {
-    ok: true,
+    ok: !fatal,
+    fatal,
     incremental,
     division: divLabel,
-    timedOut: Boolean(timedOut),
+    timedOut,
+    incomplete,
     shards,
     ...payload.stats,
     errors: errors.slice(0, 5),

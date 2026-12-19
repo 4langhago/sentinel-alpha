@@ -19,10 +19,19 @@ description: sentinel-alpha(시세 인사이트, PUBLIC 저장소, Netlify aucti
 
 ## 2. 공공 API 한도
 
-- 온비드(공매) 개발계정 일일 1,000회. 로컬 수집기 `collect-auctions-local.mjs --max` 기본 400, `refresh-now?target=auctions` 기본 400·상한 1,000, 그리고 **스케줄 함수 `refresh-auctions` 가 3시간마다 같은 한도를 쓴다**.
-- 국토부 실거래(MOLIT): `refresh-now` 기본 `max_calls` 900·상한 1,000.
+- 온비드(공매) 개발계정 일일 1,000회. 로컬 수집기 `collect-auctions-local.mjs --max` 기본 400, `refresh-now?target=auctions` 기본 400, 그리고 **3시간마다 도는 백그라운드 수집기(`collect-worker-background`)가 실행당 최대 120회, 하루 최대 960회를 쓴다**(평소에는 하루 수십 회).
+- 국토부 실거래(MOLIT): 백그라운드 수집기가 하루 1회 최대 900회. `refresh-now` 기본 `max_calls` 900.
+- 서버에서 도는 수집(스케줄 + `refresh-now`)은 하루(KST) 호출 수를 합쳐 세고 실거래 900회·공매 960회에서 멈춘다(`lib/runState.mjs`). **PC 에서 돌린 수집은 여기에 잡히지 않으므로** 같은 날 함께 쓰면 직접 더해 봐야 한다.
 - 이 상한을 올리거나 반복 호출·재시도 루프·스케줄 빈도를 늘리는 변경은 사용자 확인 후. 같은 날 수집기·refresh-now·스케줄 함수 호출량이 합산되어 한도를 넘을 수 있다.
 - 한도 초과(`LIMITED_NUMBER`/요청제한) 응답 시 재시도하지 말고 다음 날로 미룬다.
+
+### 수집 구조
+
+- 스케줄 함수(`refresh-trades`, `refresh-auctions`)는 30초에 잘리므로 시작 신호만 보낸다. 수집·병합·저장은 `collect-worker-background`(최대 15분)가 한다. 파일 이름의 `-background` 접미사를 바꾸면 일반 함수가 되어 수집이 끝나지 못한다.
+- 깨우는 데 `REFRESH_TOKEN` 이 필요하다. 없으면 자동 수집이 시작되지 않는다.
+- 실거래는 시군구마다 마지막 시도·완료 시각을 인덱스의 `sgg_progress` 에 남기고 오래된 곳부터 돈다. 중단됐다 살아나면 빈 달까지 스스로 채운다.
+- 지역코드(`lib/regionCodes.mjs`)는 틀려도 API 가 오류를 내지 않는다(0건이거나 다른 도시의 거래가 온다). 행정구역이 바뀌면 공매 샤드의 지역 이름과 대조해 고친다.
+- 살아 있는지는 `npm run check:freshness` 또는 `/api/health` 의 `collection` 으로 본다. GitHub Actions `데이터 수집 확인` 이 매일 같은 검사를 하고, 실패하면 GitHub 가 메일을 보낸다.
 
 ## 3. 공개 저장소 점검 (커밋 전 스테이징 diff)
 
