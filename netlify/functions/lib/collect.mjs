@@ -7,7 +7,7 @@ import { ALL_SGG } from './regionCodes.mjs'
 // 전국 계획은 145개 시군구 × 3개월 × 5종목 = 2,175회로 이 예산을 넘는다.
 // 즉 한 번의 실행은 전국을 다 돌지 못한다. 시군구마다 마지막 수집 시각을 남기고
 // 가장 오래된 곳부터 이어 돌아 며칠에 걸쳐 전국을 훑으며, 저장 시에는 반드시 기존
-// 데이터와 병합해야(storage.mergeWithStored) 이번 구간 밖의 지역이 사라지지 않는다.
+// 데이터와 병합해야(storage.mergeAndSave) 이번 구간 밖의 지역이 사라지지 않는다.
 export const DEFAULT_MAX_CALLS = 900
 export const DEFAULT_MONTHS = 3
 /** 오래 멈췄다 살아났을 때 한 번에 거슬러 올라갈 최대 개월 수 */

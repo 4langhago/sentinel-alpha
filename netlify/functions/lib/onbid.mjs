@@ -11,7 +11,7 @@
 //   - 일시(cltrBidBgngDt, cltrBidEndDt)는 yyyyMMddHHmm    (예: 202612141400)
 //   - 면적(landSqms, bldSqms)은 ㎡
 //   - ltnoPnu(PNU 19자리) 앞 5자리가 그대로 시군구 법정동코드다
-import { pick, toInt, toFloat, readError, normalizeServiceKey } from './xmlPick.mjs'
+import { detach, pick, toInt, toFloat, readError, normalizeServiceKey } from './xmlPick.mjs'
 import {
   resolveSido,
   SIDO_TO_ONBID,
@@ -259,8 +259,8 @@ export async function fetchAuctionPage({
   const merged = sido && SIDO_TO_ONBID[sido] === '전남광주통합특별시'
   if (merged) {
     const only = items.filter((it) => it.sido === sido)
-    return { items: only, total: toInt(pick(xml, 'totalCount')), mergedSido: true }
+    return { items: detach(only), total: toInt(pick(xml, 'totalCount')), mergedSido: true }
   }
 
-  return { items, total: toInt(pick(xml, 'totalCount')) }
+  return { items: detach(items), total: toInt(pick(xml, 'totalCount')) }
 }

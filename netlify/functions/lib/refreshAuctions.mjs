@@ -22,8 +22,7 @@ import { getStore } from '@netlify/blobs'
 import { collectAuctions } from './collectAuctions.mjs'
 import {
   AUCTION_PREFIX,
-  mergeAuctionsWithStored,
-  writeAuctionShardsToStore,
+  mergeAndSaveAuctions,
   readAuctionIndex,
 } from './auctionStorage.mjs'
 import { PROPERTY_DIVISIONS } from './onbidCodes.mjs'
@@ -225,39 +224,23 @@ export async function runAuctionRefresh({
     }
   }
 
-  // 이번에 안 보인 물건은 지우지 않고 CLOSED로 남긴다(mergeAuctionsWithStored 안에서 처리).
-  const finalPayload = await mergeAuctionsWithStored(payload, seenIds, seenAt, log).catch((e) => e)
-  if (finalPayload instanceof Error) return saveFailed(finalPayload)
-  if (!finalPayload) {
-    return {
-      ok: false,
-      reason: 'merge_check_failed',
-      detail: '기존 데이터를 온전히 읽지 못해 저장을 건너뛰었습니다.',
-      calls: payload.stats.calls,
-    }
-  }
-
-  const shards = await writeAuctionShardsToStore(
+  // 이번에 안 보인 물건은 지우지 않고 CLOSED로 남긴다(mergeAuctions 참고).
+  const stored = await mergeAndSaveAuctions(
     getStore('auctions'),
     {
-      ...finalPayload,
+      ...payload,
       division_watermarks: marks,
       division_cursors: cursors,
       incremental_watermark: oldestMark(marks, seenAt),
     },
-    // 바뀐 지역의 샤드만 쓴다. 강제 전량은 어긋난 저장소를 되돌리는 용도라 전부 쓴다.
-    forceFull
-      ? {}
-      : {
-          touchedSggCodes: finalPayload.touchedSggCodes,
-          touchedSidos: finalPayload.touchedSidos,
-          touchedOrphan: finalPayload.touchedOrphan,
-        }
+    seenIds,
+    // 강제 전량은 어긋난 저장소를 되돌리는 용도라 바뀌지 않은 지역까지 다시 쓴다.
+    { rewriteAll: forceFull, log }
   ).catch((e) => e)
-  if (shards instanceof Error) return saveFailed(shards)
+  if (stored instanceof Error) return saveFailed(stored)
 
   log(
-    `샤드 ${shards}개 저장 — ${payload.stats.collected}건 수집 ` +
+    `샤드 ${stored.shards}개 저장 — ${payload.stats.collected}건 수집 ` +
       `(호출 ${payload.stats.calls}회, 실패 ${payload.stats.errors}건, ${payload.stats.elapsed_sec}초` +
       `${incomplete ? `, 중단 — 다음에 p${cursors[division].page}부터 이어받음` : ''})`
   )
@@ -270,7 +253,7 @@ export async function runAuctionRefresh({
     division: divLabel,
     timedOut,
     incomplete,
-    shards,
+    shards: stored.shards,
     ...payload.stats,
     errors: errors.slice(0, 5),
   }

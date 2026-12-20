@@ -19,9 +19,13 @@
 
 import { isSafeShardKey } from './shardKey.mjs'
 import { mapLimit } from './mapLimit.mjs'
+import { topList } from './topList.mjs'
 
 const PREFIX = 'auction'
 export { PREFIX as AUCTION_PREFIX }
+
+/** 시군구를 동시에 몇 곳씩 합칠지. 메모리에 한꺼번에 올라오는 지역 수이기도 하다. */
+const REGION_CONCURRENCY = 8
 
 /**
  * 물건의 실제 상태를 계산한다.
@@ -74,26 +78,39 @@ export const DEADLINE_SHARD_LIMIT = 500
  */
 const RECENT_MIN_PER_DIVISION = 50
 
+const divisionKey = (it) => it.prpt_div || '(미분류)'
+
 export function pickRecent(sortedItems, limit = RECENT_SHARD_LIMIT) {
   if (sortedItems.length <= limit) return sortedItems
-
   const groups = new Map()
   for (const it of sortedItems) {
-    const key = it.prpt_div || '(미분류)'
-    if (!groups.has(key)) groups.set(key, [])
-    groups.get(key).push(it)
+    const key = divisionKey(it)
+    if (!groups.has(key)) groups.set(key, { total: 0, items: [] })
+    const g = groups.get(key)
+    g.total++
+    g.items.push(it)
   }
-  if (groups.size <= 1) return sortedItems.slice(0, limit)
+  return pickFromGroups(groups, limit)
+}
+
+/**
+ * @param {Map<string, {total: number, items: object[]}>} groups 재산유형별 전체 건수와
+ *   정렬된 앞쪽 물건. items는 limit건까지만 있으면 된다.
+ */
+function pickFromGroups(groups, limit) {
+  const total = [...groups.values()].reduce((n, g) => n + g.total, 0)
+  if (total <= limit || groups.size <= 1) {
+    return [...groups.values()].flatMap((g) => g.items).sort(byDefault).slice(0, limit)
+  }
 
   // 비중대로 배분하되 유형마다 최소치를 보장한다. 최소치 합이 한도를 넘으면
   // 균등 분배로 물러난다(유형 수가 늘어도 깨지지 않게).
-  const total = sortedItems.length
   const minEach = Math.min(RECENT_MIN_PER_DIVISION, Math.floor(limit / groups.size))
   const quota = new Map()
   let assigned = 0
-  for (const [key, list] of groups) {
-    const want = Math.max(minEach, Math.round((list.length / total) * limit))
-    const give = Math.min(want, list.length)
+  for (const [key, g] of groups) {
+    const want = Math.max(minEach, Math.round((g.total / total) * limit))
+    const give = Math.min(want, g.total)
     quota.set(key, give)
     assigned += give
   }
@@ -108,11 +125,11 @@ export function pickRecent(sortedItems, limit = RECENT_SHARD_LIMIT) {
     }
   }
   // 남는 자리는 아직 안 쓴 물건이 있는 유형에 큰 순서로 채운다.
-  const order = [...groups.entries()].sort((a, b) => b[1].length - a[1].length)
+  const order = [...groups.entries()].sort((a, b) => b[1].total - a[1].total)
   let slack = limit - assigned
-  for (const [key, list] of order) {
+  for (const [key, g] of order) {
     if (slack <= 0) break
-    const room = list.length - quota.get(key)
+    const room = g.total - quota.get(key)
     if (room <= 0) continue
     const add = Math.min(room, slack)
     quota.set(key, quota.get(key) + add)
@@ -120,7 +137,7 @@ export function pickRecent(sortedItems, limit = RECENT_SHARD_LIMIT) {
   }
 
   const picked = []
-  for (const [key, list] of groups) picked.push(...list.slice(0, quota.get(key)))
+  for (const [key, g] of groups) picked.push(...g.items.slice(0, quota.get(key)))
   return picked.sort(byDefault)
 }
 
@@ -167,134 +184,157 @@ export function computeAuctionStats(items) {
   }
 }
 
+/** computeAuctionStats가 쓰는 값만 남긴다. 시도·전국 통계는 중위값이라 모든 물건을 봐야 한다. */
+const statFields = ({ status, min_bid_price, discount_rate, appraisal_price }) => ({
+  status,
+  min_bid_price,
+  discount_rate,
+  appraisal_price,
+})
+
 /**
- * 수집 payload를 조회용 샤드 묶음으로 변환한다.
+ * 조회용 샤드를 시군구 하나씩 넣어 가며 만든다.
+ *
+ * 전국 물건을 한꺼번에 들고 만들다 2026-12-20 압류재산 수집이 메모리 한도(1GB)를 넘겨
+ * 저장 직전에 강제 종료됐다. 지역을 하나 넣을 때마다 전국·시도 샤드에 필요한 것만
+ * 남기고 버린다.
+ * @param {string} nowIso 상태(마감 여부) 판정 기준 시각
+ */
+function createAuctionShardBuilder(nowIso) {
+  const sggStats = {}
+  const sidos = new Map() // 시도 → { stats, top }
+  const divisions = new Map() // 재산유형 → { total, top }
+  const overall = []
+  const byDivision = {}
+  const byUse = {}
+  // 온비드가 "미정"을 2999년으로 적어 보내는 물건이 있다(2026-09-05 실측 87건). 3년 앞을
+  // 넘는 종료일시는 실제 일정이 아니라고 보고 마감임박 판정에서만 제외한다.
+  const plausibleEndMax = new Date(Date.now() + 3 * 365 * 24 * 60 * 60 * 1000).toISOString()
+  // 마감임박: 아직 안 끝났고 종료일시가 미래인 물건만. 사용자 체감 가치가 가장 큰 목록이다.
+  const deadline = topList(DEADLINE_SHARD_LIMIT, byDeadline)
+  const now = new Date().toISOString()
+
+  return {
+    get total() {
+      return overall.length
+    },
+
+    /**
+     * 한 시군구의 전체 물건을 넣고, 저장할 샤드를 돌려받는다.
+     *
+     * code가 없으면 시군구 코드가 없는 물건(PNU가 빈 건물 물건)이며 orphan.json에
+     * **잘라내지 않고** 모아 둔다. 이 샤드가 없으면 시군구 샤드만으로 전체를 되짚을 때
+     * 이 물건들을 통째로 잃는다 — 운영에서 70,138건 중 9,186건(13%)이 사라질 뻔했다.
+     */
+    addRegion(code, regionItems) {
+      // 상태를 먼저 최신화한다. 정렬이 "진행 중인 것 먼저, 마감임박순"이라 상태가 낡아
+      // 있으면 이미 끝난 물건이 앞자리를 차지해, recent.json이 만료 물건 3,000건으로
+      // 채워지고 읽는 쪽에서 걸러낸 뒤 **전국 화면이 0건**이 된다. 실제로 그렇게 됐다.
+      const items = withEffectiveStatus(regionItems, nowIso).sort(byDefault)
+      if (code) {
+        const head = items[0]
+        sggStats[code] = {
+          code,
+          sido: head.sido,
+          sgg: head.sgg,
+          name: head.region_name,
+          total: items.length,
+          ...computeAuctionStats(items),
+        }
+      }
+      for (const it of items) {
+        const slim = statFields(it)
+        overall.push(slim)
+        if (it.sido) {
+          if (!sidos.has(it.sido)) sidos.set(it.sido, { stats: [], top: topList(SIDO_SHARD_LIMIT, byDefault) })
+          const sido = sidos.get(it.sido)
+          sido.stats.push(slim)
+          sido.top.add(it)
+        }
+        const key = divisionKey(it)
+        if (!divisions.has(key)) divisions.set(key, { total: 0, top: topList(RECENT_SHARD_LIMIT, byDefault) })
+        const division = divisions.get(key)
+        division.total++
+        division.top.add(it)
+        if (it.status !== 'CLOSED' && it.bid_end_at && it.bid_end_at > now && it.bid_end_at < plausibleEndMax) {
+          deadline.add(it)
+        }
+        if (it.prpt_div) byDivision[it.prpt_div] = (byDivision[it.prpt_div] || 0) + 1
+        if (it.use_mcls) byUse[it.use_mcls] = (byUse[it.use_mcls] || 0) + 1
+      }
+      return { key: `${PREFIX}/${code ? `sgg/${code}` : 'orphan'}.json`, value: { items } }
+    },
+
+    /** 시군구를 다 넣은 뒤의 나머지 샤드. index.json이 마지막이다. */
+    finish(meta) {
+      const out = []
+      const sidoStats = {}
+      for (const [sido, { stats, top }] of sidos) {
+        out.push({ key: `${PREFIX}/sido/${sido}.json`, value: { items: top.get() } })
+        sidoStats[sido] = { sido, total: stats.length, ...computeAuctionStats(stats) }
+      }
+      const groups = new Map([...divisions].map(([key, { total, top }]) => [key, { total, items: top.get() }]))
+      out.push({ key: `${PREFIX}/recent.json`, value: { items: pickFromGroups(groups, RECENT_SHARD_LIMIT) } })
+      out.push({ key: `${PREFIX}/deadline.json`, value: { items: deadline.get() } })
+      out.push({
+        key: `${PREFIX}/index.json`,
+        value: {
+          last_update: meta.last_update,
+          source: meta.source,
+          stats: meta.stats,
+          /**
+           * 증분 수집이 "여기까지는 확실히 봤다"고 보증하는 시각.
+           * 다음 실행이 이 값에서 겹침을 두고 이어받는다. 시간 예산에 걸려 잘린
+           * 실행은 이 값을 전진시키지 않아, 못 본 구간이 조용히 건너뛰어지지 않는다.
+           */
+          incremental_watermark: meta.incremental_watermark || meta.last_update,
+          /**
+           * 재산유형별 워터마크. 한 실행이 한 종류만 처리하므로(함수 시간 제한),
+           * 종류마다 "어디까지 봤는지"를 따로 남겨야 다음 실행이 이어받을 수 있다.
+           */
+          division_watermarks: meta.division_watermarks,
+          /**
+           * 재산유형별 이어받기 페이지. 한 창을 한 번에 못 끝냈을 때 어디서 끊겼는지.
+           * 이게 없으면 그 재산유형은 1페이지만 무한 반복해 뒤쪽이 갱신되지 않는다.
+           */
+          division_cursors: meta.division_cursors || {},
+          total_items: overall.length,
+          open_items: overall.filter((it) => it.status !== 'CLOSED').length,
+          // 전국 집계. 지역을 안 고른 첫 화면의 요약 카드가 이 값을 쓴다 —
+          // 없으면 시도/시군구를 고르기 전까지 요약이 전부 "-"로 비어 보인다.
+          overall: computeAuctionStats(overall),
+          sido: sidoStats,
+          sgg: sggStats,
+          division_totals: byDivision,
+          use_totals: byUse,
+          sido_shard_limit: SIDO_SHARD_LIMIT,
+          recent_shard_limit: RECENT_SHARD_LIMIT,
+        },
+      })
+      return out
+    },
+  }
+}
+
+/** 시군구 코드별로 묶는다. 코드가 없는 물건은 '' 아래로 간다. */
+const groupBySgg = (items) => {
+  const groups = new Map([['', []]])
+  for (const it of items) {
+    const code = it.sgg_code || ''
+    if (!groups.has(code)) groups.set(code, [])
+    groups.get(code).push(it)
+  }
+  return groups
+}
+
+/**
+ * 수집 payload 전체를 조회용 샤드 묶음으로 변환한다 (로컬 수집용).
  * @returns {{ key: string, value: object }[]}
  */
 export function buildAuctionShards(payload) {
-  // 샤드를 만들기 전에 상태를 최신화한다.
-  //
-  // 정렬(byDefault)이 "진행 중인 것 먼저, 마감임박순"이라 상태가 낡아 있으면
-  // 이미 끝난 물건이 앞자리를 차지한다. 그러면 recent.json(전국 목록의 원천)이
-  // 만료 물건 3,000건으로 채워져, 읽는 쪽에서 걸러낸 뒤 **전국 화면이 0건**이 된다.
-  // 실제로 그렇게 됐다. 여기서 한 번 맞춰두면 정렬·집계·샤드가 모두 일관된다.
-  const items = withEffectiveStatus(payload.items, payload.last_update).sort(byDefault)
-
-  const bySgg = new Map()
-  const bySido = new Map()
-  for (const it of items) {
-    // 시군구 코드가 없는 물건(PNU가 빈 건물 물건)은 시군구 샤드에 못 넣는다.
-    // 시도 샤드와 전국 샤드에는 정상적으로 들어가므로 화면에서 사라지지는 않는다.
-    if (it.sgg_code) {
-      if (!bySgg.has(it.sgg_code)) bySgg.set(it.sgg_code, [])
-      bySgg.get(it.sgg_code).push(it)
-    }
-    if (it.sido) {
-      if (!bySido.has(it.sido)) bySido.set(it.sido, [])
-      bySido.get(it.sido).push(it)
-    }
-  }
-
-  const out = []
-
-  const sggStats = {}
-  for (const [code, list] of bySgg) {
-    out.push({ key: `${PREFIX}/sgg/${code}.json`, value: { items: list } })
-    const head = list[0]
-    sggStats[code] = {
-      code,
-      sido: head.sido,
-      sgg: head.sgg,
-      name: head.region_name,
-      total: list.length,
-      ...computeAuctionStats(list),
-    }
-  }
-
-  const sidoStats = {}
-  for (const [sido, list] of bySido) {
-    out.push({ key: `${PREFIX}/sido/${sido}.json`, value: { items: list.slice(0, SIDO_SHARD_LIMIT) } })
-    sidoStats[sido] = { sido, total: list.length, ...computeAuctionStats(list) }
-  }
-
-  out.push({ key: `${PREFIX}/recent.json`, value: { items: pickRecent(items) } })
-
-  /**
-   * 시군구 코드가 없는 물건(PNU가 빈 건물 물건)을 **잘라내지 않고** 모아 둔다.
-   *
-   * 이 샤드가 없으면 readAllAuctions()가 시군구 샤드만으로 전체를 복원하다가
-   * 이 물건들을 통째로 잃는다. 실제로 운영에서 70,138건 중 9,186건(13%)이
-   * 병합 때마다 사라질 뻔했고, 축소 가드가 저장을 거부해 드러났다.
-   * recent.json으로 되찾으려던 기존 방식은 그쪽이 3,000건으로 잘려 있어
-   * 일부만 복구됐다 — 잘리지 않는 전용 샤드가 필요하다.
-   */
-  const orphans = items.filter((it) => !it.sgg_code)
-  out.push({ key: `${PREFIX}/orphan.json`, value: { items: orphans } })
-
-  // 마감임박: 아직 안 끝났고 종료일시가 미래인 물건만. 사용자 체감 가치가 가장 큰 목록이다.
-  const now = new Date().toISOString()
-  // 온비드가 "미정"을 2999년으로 적어 보내는 물건이 있다. 3년 앞을 넘는
-  // 종료일시는 실제 일정이 아니라고 보고 마감임박 판정에서만 제외한다.
-  const PLAUSIBLE_END_MAX = new Date(Date.now() + 3 * 365 * 24 * 60 * 60 * 1000).toISOString()
-  const deadline = items
-    // 종료일시가 2999년 같은 자리표시자인 물건이 87건 있다(2026-09-05 실측).
-    // 마감임박 목록에 넣으면 D-day가 무의미해지므로 여기서만 제외한다
-    // — 목록·검색에서는 그대로 보인다.
-    .filter(
-      (it) =>
-        it.status !== 'CLOSED' &&
-        it.bid_end_at &&
-        it.bid_end_at > now &&
-        it.bid_end_at < PLAUSIBLE_END_MAX
-    )
-    .sort(byDeadline)
-    .slice(0, DEADLINE_SHARD_LIMIT)
-  out.push({ key: `${PREFIX}/deadline.json`, value: { items: deadline } })
-
-  const byDivision = {}
-  const byUse = {}
-  for (const it of items) {
-    if (it.prpt_div) byDivision[it.prpt_div] = (byDivision[it.prpt_div] || 0) + 1
-    if (it.use_mcls) byUse[it.use_mcls] = (byUse[it.use_mcls] || 0) + 1
-  }
-
-  out.push({
-    key: `${PREFIX}/index.json`,
-    value: {
-      last_update: payload.last_update,
-      source: payload.source,
-      stats: payload.stats,
-      /**
-       * 증분 수집이 "여기까지는 확실히 봤다"고 보증하는 시각.
-       * 다음 실행이 이 값에서 겹침을 두고 이어받는다. 시간 예산에 걸려 잘린
-       * 실행은 이 값을 전진시키지 않아, 못 본 구간이 조용히 건너뛰어지지 않는다.
-       */
-      incremental_watermark: payload.incremental_watermark || payload.last_update,
-      /**
-       * 재산유형별 워터마크. 한 실행이 한 종류만 처리하므로(함수 시간 제한),
-       * 종류마다 "어디까지 봤는지"를 따로 남겨야 다음 실행이 이어받을 수 있다.
-       */
-      division_watermarks: payload.division_watermarks,
-      /**
-       * 재산유형별 이어받기 페이지. 한 창을 한 번에 못 끝냈을 때 어디서 끊겼는지.
-       * 이게 없으면 그 재산유형은 1페이지만 무한 반복해 뒤쪽이 갱신되지 않는다.
-       */
-      division_cursors: payload.division_cursors || {},
-      total_items: items.length,
-      open_items: items.filter((it) => it.status !== 'CLOSED').length,
-      // 전국 집계. 지역을 안 고른 첫 화면의 요약 카드가 이 값을 쓴다 —
-      // 없으면 시도/시군구를 고르기 전까지 요약이 전부 "-"로 비어 보인다.
-      overall: computeAuctionStats(items),
-      sido: sidoStats,
-      sgg: sggStats,
-      division_totals: byDivision,
-      use_totals: byUse,
-      sido_shard_limit: SIDO_SHARD_LIMIT,
-      recent_shard_limit: RECENT_SHARD_LIMIT,
-    },
-  })
-
-  return out
+  const builder = createAuctionShardBuilder(payload.last_update)
+  const regions = [...groupBySgg(payload.items)].map(([code, items]) => builder.addRegion(code, items))
+  return [...regions, ...builder.finish(payload)]
 }
 
 // ── 조회 ──────────────────────────────────────────
@@ -413,14 +453,8 @@ export function mergeAuctions(existing, incoming, seenIds, seenAt) {
   for (const it of existing) map.set(it.id, it)
 
   let closed = 0
-  // 이번 병합으로 내용이 바뀐 시군구/시도. 증분 저장에서 이 샤드들만 다시 쓴다.
-  // 시도 샤드는 하나가 3MB라 16개를 매번 쓰면 48MB가 되어, 수집보다 저장이
-  // 훨씬 오래 걸린다(실측: 회당 65MB를 쓰다 함수 30초 한도에 걸렸다).
-  const touchedSggCodes = new Set()
+  // 이번 병합으로 내용이 바뀐 시도. 증분 저장에서 이 시도의 샤드만 다시 쓴다.
   const touchedSidos = new Set()
-  // 시군구 코드가 없는 물건이 바뀌었는지. orphan 샤드는 1만 건·11MB라
-  // 바뀌지 않았으면 다시 쓰지 않는다.
-  let touchedOrphan = false
   for (const [id, old] of map) {
     if (seenIds.has(id)) continue
     if (old.status === 'CLOSED') continue
@@ -444,11 +478,6 @@ export function mergeAuctions(existing, incoming, seenIds, seenAt) {
     // 마지막으로 본 시각(last_seen_at)은 그대로 두어 "우리가 언제까지 확인했는지"가
     // 화면에 정직하게 남게 한다.
     map.set(id, { ...old, status: 'CLOSED', closed_detected_at: seenAt })
-    // 마감은 시군구 샤드를 다시 쓸 이유가 되지 않는다. bid_end_at만 있으면
-    // 읽는 쪽에서 effectiveStatus()로 계산할 수 있는 값이기 때문이다.
-    // 여기서 touched에 넣으면 하루 수천 건씩 나는 마감이 전국 샤드를 매번
-    // 다시 쓰게 만들어, 증분 수집의 이점이 저장 단계에서 통째로 사라진다.
-    // (전역 샤드 index/recent/deadline은 어차피 매번 다시 쓰므로 즉시 정확해진다.)
     closed++
   }
 
@@ -456,16 +485,12 @@ export function mergeAuctions(existing, incoming, seenIds, seenAt) {
     const old = map.get(it.id)
     // first_seen_at은 처음 본 시각을 지켜야 하므로 기존 값을 유지한다.
     map.set(it.id, old ? { ...it, first_seen_at: old.first_seen_at || it.first_seen_at } : it)
-    if (it.sgg_code) touchedSggCodes.add(it.sgg_code)
-    else touchedOrphan = true
     if (it.sido) touchedSidos.add(it.sido)
-    // 시군구·시도가 바뀐 경우(드물지만 원본 정정) 옛 샤드에서도 빼야 하므로 함께 표시한다.
-    if (old?.sgg_code && old.sgg_code !== it.sgg_code) touchedSggCodes.add(old.sgg_code)
+    // 시도가 바뀐 경우(드물지만 원본 정정) 옛 시도 샤드에서도 빼야 한다.
     if (old?.sido && old.sido !== it.sido) touchedSidos.add(old.sido)
-    if (old && !old.sgg_code && it.sgg_code) touchedOrphan = true
   }
 
-  return { items: [...map.values()].sort(byDefault), closed, touchedSggCodes, touchedSidos, touchedOrphan }
+  return { items: [...map.values()].sort(byDefault), closed, touchedSidos }
 }
 
 /**
@@ -492,63 +517,127 @@ export async function mergeAuctionsWithStored(
   }
   if (existing.length === 0) return payload
 
-  const { items, closed, touchedSggCodes, touchedSidos, touchedOrphan } = mergeAuctions(existing, payload.items, seenIds, seenAt)
+  const { items, closed } = mergeAuctions(existing, payload.items, seenIds, seenAt)
   log(
     `기존 ${existing.length.toLocaleString()}건과 병합 → ${items.length.toLocaleString()}건 ` +
       `(신규 ${(items.length - existing.length).toLocaleString()}건, 마감 처리 ${closed}건)`
   )
-  return { ...payload, items, touchedSggCodes, touchedSidos, touchedOrphan }
+  return { ...payload, items }
 }
 
 /**
- * 샤드를 Blobs에 저장한다. index.json은 마지막에 써서, 샤드가 다 올라가기 전의
- * index를 읽고 빈 결과를 내는 일이 없게 한다.
+ * 이번 수집분을 저장된 기존 물건과 합쳐 저장한다.
+ *
+ * 시군구를 하나씩 읽고 → 합치고 → 쓰고 → 버린다(createAuctionShardBuilder 참고).
+ * 하나라도 읽지 못하면 던진다. index.json은 마지막에 쓰므로 그때까지 서비스와 수집
+ * 진행 기록(워터마크·커서)은 이전 상태 그대로고, 다음 실행이 같은 구간을 다시 받는다.
+ *
+ * 지역이 바뀐 물건은 **새 지역에 모두 쓴 뒤에야** 옛 지역에서 뺀다. 반대로 하면 그 사이
+ * 실행이 끊겼을 때 어느 샤드에도 없게 되고, 온비드가 끝난 물건은 다시 주지 않으므로
+ * 영영 잃는다. 끊기면 중복이 남는데, 중복은 다음 실행이 알아보고 걷어 낸다.
+ *
+ * @param {object} payload items와 index.json에 남길 메타데이터
+ * @param {Set<string>} seenIds 이번 수집에서 실제로 본 id
+ * @param {boolean} [opts.rewriteAll] 바뀌지 않은 지역까지 모두 다시 쓴다(어긋난 저장소 복구용)
+ * @returns {Promise<{shards: number, total: number, closed: number}>}
  */
-export async function writeAuctionShardsToStore(
-  store,
-  payload,
-  // 실측(2026-09-04, 220KB 샤드): 동시성 8은 샤드당 286ms, 24는 177ms, 48은 147ms.
-  // 48부터는 개선폭이 줄고 한도에 걸릴 위험이 커져 24를 기본으로 둔다.
-  { force = false, touchedSggCodes = null, touchedSidos = null, touchedOrphan = null, concurrency = 24 } = {}
-) {
+export async function mergeAndSaveAuctions(store, payload, seenIds, { rewriteAll = false, log = () => {} } = {}) {
+  const seenAt = payload.last_update
   const prev = await readAuctionShard(`${PREFIX}/index.json`, { requireExists: true })
+  const registered = new Set(Object.keys(prev?.sgg || {}))
+  const incoming = groupBySgg(payload.items)
+  const newCodeOf = new Map(payload.items.map((it) => [it.id, it.sgg_code || '']))
+
+  const orphanKey = `${PREFIX}/orphan.json`
+  const orphan = await readAuctionShard(orphanKey, { requireExists: true })
+  // 없는 채로 저장하면 시군구 코드가 없는 물건 1만여 건이 조용히 사라진다.
+  if (prev && !orphan?.items) throw new Error(`공매 샤드 누락: ${orphanKey}`)
+
+  const builder = createAuctionShardBuilder(seenAt)
+  const touchedSidos = new Set()
+  const storedIds = new Set()
+  /** 물건이 빠져나간 샤드. 나머지를 다 쓴 뒤에 쓴다. */
+  const shrunk = []
+  // 지역이 바뀐 물건의 처음 본 시각. 코드가 없던 물건에 코드가 생기는 경우가 가장 흔해 미리
+  // 채운다. (시군구끼리 옮겨 간 물건은 새 지역이 먼저 처리되면 이번 시각으로 바뀐다.)
+  const firstSeen = new Map((orphan?.items || []).map((it) => [it.id, it.first_seen_at]))
+  let closed = 0
+  let written = 0
+
+  const mergeRegion = async (code) => {
+    const key = code ? `${PREFIX}/sgg/${code}.json` : orphanKey
+    const stored = code ? await readAuctionShard(key, { requireExists: true }) : orphan
+    if (!stored?.items && registered.has(code)) throw new Error(`공매 시군구 샤드 누락: ${key}`)
+
+    const stay = []
+    const leave = []
+    for (const it of stored?.items || []) {
+      const duplicate = storedIds.has(it.id)
+      storedIds.add(it.id)
+      // 이번에 받은 물건은 받은 지역에만, 나머지는 먼저 나온 지역에만 남긴다.
+      const belongs = newCodeOf.has(it.id) ? newCodeOf.get(it.id) === code : !duplicate
+      ;(belongs ? stay : leave).push(it)
+    }
+    for (const it of leave) {
+      firstSeen.set(it.id, it.first_seen_at)
+      touchedSidos.add(it.sido)
+    }
+    const fresh = (incoming.get(code) || []).map((it) =>
+      firstSeen.get(it.id) ? { ...it, first_seen_at: firstSeen.get(it.id) } : it
+    )
+    if (code && stay.length + leave.length + fresh.length === 0) return
+
+    const merged = mergeAuctions(stay, fresh, seenIds, seenAt)
+    closed += merged.closed
+    for (const sido of merged.touchedSidos) touchedSidos.add(sido)
+    const shard =
+      code && merged.items.length === 0 ? { key, value: { items: [] } } : builder.addRegion(code, merged.items)
+
+    // 마감으로만 바뀐 지역은 쓰지 않는다. 읽는 쪽이 effectiveStatus()로 계산하기 때문이다.
+    // 여기서 쓰면 하루 수천 건씩 나는 마감이 전국 샤드를 매번 다시 쓰게 만든다.
+    if (leave.length > 0) shrunk.push(shard)
+    if (fresh.length > 0 || rewriteAll || !stored) {
+      await store.setJSON(key, leave.length > 0 ? { items: [...shard.value.items, ...leave] } : shard.value)
+      written++
+    }
+  }
+  const codes = new Set([...registered, ...incoming.keys()])
+  codes.delete('')
+  await mapLimit([...codes], REGION_CONCURRENCY, mergeRegion)
+  // 코드가 없는 물건은 마지막에. 같은 물건이 시군구 샤드에도 있으면 그쪽이 맞다.
+  await mergeRegion('')
+  const before = storedIds.size
+
+  // 이번 저장이 기존보다 데이터를 줄이면 막는다. 어딘가를 못 읽은 것이고, 그대로
+  // index를 쓰면 그만큼 서비스에서 사라진다.
   const prevTotal = prev?.total_items || 0
-  if (prevTotal > payload.items.length && !force) {
+  if (prevTotal > builder.total) {
     throw new Error(
-      `저장 거부: 기존 ${prevTotal.toLocaleString()}건 → 이번 ${payload.items.length.toLocaleString()}건으로 줄어듭니다. ` +
-        '병합이 동작했는지 확인하거나, 의도한 축소라면 force 옵션을 쓰세요.'
+      `저장 거부: 기존 ${prevTotal.toLocaleString()}건 → 이번 ${builder.total.toLocaleString()}건으로 줄어듭니다.`
     )
   }
-  const shards = buildAuctionShards(payload)
-  const indexShard = shards.find((s) => s.key === `${PREFIX}/index.json`)
+  log(
+    `기존 ${before.toLocaleString()}건과 병합 → ${builder.total.toLocaleString()}건 ` +
+      `(신규 ${(builder.total - before).toLocaleString()}건, 마감 처리 ${closed}건)`
+  )
 
-  /**
-   * 증분 갱신에서는 바뀐 시군구 샤드만 쓴다.
-   *
-   * 전량을 매번 쓰면 샤드 300여 개를 순차 저장하느라 수집보다 오래 걸려,
-   * 함수 실행 시간 제한을 넘기는 주범이 된다. 전역 샤드(index/recent/deadline/sido)는
-   * 어차피 전체 집계라 항상 다시 쓴다 — 개수가 적어 비용이 작다.
-   *
-   * touchedSggCodes가 null이면(전량 수집) 종전대로 전부 쓴다.
-   */
-  const nameIn = (key, dir) => key.slice(`${PREFIX}/${dir}/`.length, -'.json'.length)
-  const targets = shards.filter((s) => {
-    if (s === indexShard) return false
-    if (!touchedSggCodes) return true // 전량 수집 — 전부 다시 쓴다
-    if (s.key.startsWith(`${PREFIX}/sgg/`)) return touchedSggCodes.has(nameIn(s.key, 'sgg'))
-    // 시도 샤드는 3MB씩이라 16개를 매번 쓰면 48MB가 된다. 바뀐 시도만 쓴다.
-    if (s.key.startsWith(`${PREFIX}/sido/`)) return !touchedSidos || touchedSidos.has(nameIn(s.key, 'sido'))
-    // orphan은 1만 건·11MB라 시군구 없는 물건이 바뀐 경우에만 쓴다.
-    if (s.key === `${PREFIX}/orphan.json`) return touchedOrphan !== false
-    // recent/deadline은 전국 집계라 항상 다시 쓴다(작고, 마감 상태가 매번 바뀐다).
-    return true
-  })
+  const shards = builder.finish(payload)
+  const indexShard = shards.pop()
 
-  // 순차 저장은 샤드 수에 비례해 느려진다. 소량 병렬로 묶어 쓴다.
-  for (let i = 0; i < targets.length; i += concurrency) {
-    await Promise.all(targets.slice(i, i + concurrency).map((s) => store.setJSON(s.key, s.value)))
+  // 처음 나온 지역으로 옮겨 간 물건은 index에 그 지역이 있어야 다음 실행이 찾는다. 옛 지역에서
+  // 빼기 전에 지역만 먼저 올린다(건수·워터마크·커서는 이전 값 그대로 둔다).
+  if (prev && shrunk.length > 0 && [...codes].some((code) => !registered.has(code))) {
+    await store.setJSON(indexShard.key, { ...prev, sgg: { ...indexShard.value.sgg, ...prev.sgg } })
   }
-  // index는 마지막에. 샤드가 다 올라가기 전의 index를 읽고 빈 결과를 내는 일이 없게 한다.
-  if (indexShard) await store.setJSON(indexShard.key, indexShard.value)
-  return targets.length + (indexShard ? 1 : 0)
+  await mapLimit(shrunk, REGION_CONCURRENCY, ({ key, value }) => store.setJSON(key, value))
+
+  // 시도 샤드는 3MB씩이라 바뀐 시도만 쓴다. recent/deadline은 전국 집계라 항상 쓴다.
+  const sidoPrefix = `${PREFIX}/sido/`
+  const targets = shards.filter(
+    ({ key }) =>
+      rewriteAll || !key.startsWith(sidoPrefix) || touchedSidos.has(key.slice(sidoPrefix.length, -'.json'.length))
+  )
+  await mapLimit(targets, REGION_CONCURRENCY, ({ key, value }) => store.setJSON(key, value))
+  await store.setJSON(indexShard.key, indexShard.value)
+  return { shards: written + shrunk.length + targets.length + 1, total: builder.total, closed }
 }

@@ -17,6 +17,14 @@ export const pick = (body, ...names) => {
   return ''
 }
 
+/**
+ * 파싱한 값을 원문에서 떼어 낸다.
+ *
+ * V8은 긴 문자열에서 잘라 낸 조각을 복사하지 않고 원문을 가리키게 둔다. 물건명 하나만
+ * 남아 있어도 1MB가 넘는 응답 전체가 메모리에 남아, 100페이지면 수백 MB가 된다.
+ */
+export const detach = (items) => JSON.parse(JSON.stringify(items))
+
 export const toInt = (v) => {
   const n = parseInt(String(v).replace(/[,\s]/g, ''), 10)
   return Number.isFinite(n) ? n : 0

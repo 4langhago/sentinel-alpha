@@ -4,7 +4,7 @@
 // 응답이 XML이고, 서비스 개편으로 태그명이 구버전(한글)과 신버전(영문)이 섞여 있어
 // 양쪽을 모두 허용하는 파서를 사용한다.
 
-import { pick, toInt, toFloat, readError, normalizeServiceKey } from './xmlPick.mjs'
+import { detach, pick, toInt, toFloat, readError, normalizeServiceKey } from './xmlPick.mjs'
 
 // 온비드 클라이언트 등에서도 molit.mjs 경유로 쓰고 있어 재수출한다.
 export { normalizeServiceKey }
@@ -206,7 +206,7 @@ async function fetchTradePage({ serviceKey, service, lawdCd, dealYmd, numOfRows,
     })
   }
 
-  return { items, cancelled, rawCount, total: toInt(pick(xml, 'totalCount')) }
+  return { items: detach(items), cancelled, rawCount, total: toInt(pick(xml, 'totalCount')) }
 }
 
 /** 최근 N개월치 'YYYYMM' 목록 (당월 포함, 최신순) */

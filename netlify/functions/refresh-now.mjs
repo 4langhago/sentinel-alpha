@@ -12,7 +12,7 @@
 //                 읽어 index.json을 다시 만든다. index가 과거 버그로 일부
 //                 지역을 잃어버렸을 때 재수집 없이 복구하는 용도.
 import { getStore } from '@netlify/blobs'
-import { writeShardsToStore, reconcileFromShards, readShard, progressFrom } from './lib/storage.mjs'
+import { mergeAndSave, readShard, progressFrom } from './lib/storage.mjs'
 import { runTradeRefresh } from './lib/refreshTrades.mjs'
 import { hasValidToken } from './lib/auth.mjs'
 import { isRunning, readRunState, recordRun } from './lib/runState.mjs'
@@ -68,24 +68,25 @@ export default async (req) => {
     if (isRunning(await readRunState('trades'))) {
       return json({ ok: false, detail: '수집이 진행 중입니다. 끝난 뒤 다시 시도하세요.' }, 409)
     }
-    const { items, found, missing } = await reconcileFromShards(ALL_SGG)
-    if (items.length === 0) return json({ ok: false, detail: '복구할 샤드가 없습니다.' }, 404)
-    // 복구는 "샤드 파일이 진실"이라는 전제로 index를 다시 쓰는 작업이라
-    // 축소 가드(기존보다 줄면 거부)를 의도적으로 통과시킨다.
-    const prevIdx = await readShard('index.json')
-    const count = await writeShardsToStore(
-      getStore('trades'),
-      {
-        items,
-        last_update: new Date().toISOString(),
-        source: prevIdx?.source || 'molit',
-        months: prevIdx?.months || [],
-        sgg_progress: progressFrom(prevIdx),
-        stats: { ...(prevIdx?.stats || {}), reconciled_at: new Date().toISOString() },
-      },
-      { force: true }
-    )
-    return json({ ok: true, reconciled: true, items: items.length, sgg_found: found.length, sgg_missing: missing, shards: count })
+    // "샤드 파일이 진실"이라는 전제로 index를 다시 세운다. 줄어드는 것도 허용한다.
+    try {
+      const prevIdx = await readShard('index.json', { requireExists: true })
+      const result = await mergeAndSave(
+        getStore('trades'),
+        {
+          items: [],
+          last_update: new Date().toISOString(),
+          source: prevIdx?.source || 'molit',
+          months: prevIdx?.months || [],
+          sgg_progress: progressFrom(prevIdx),
+          stats: { ...(prevIdx?.stats || {}), reconciled_at: new Date().toISOString() },
+        },
+        { allCodes: ALL_SGG, salvage: true }
+      )
+      return json({ ok: true, reconciled: true, ...result })
+    } catch (e) {
+      return json({ ok: false, detail: e.message }, 500)
+    }
   }
 
   const serviceKey = process.env.MOLIT_API_KEY || ''

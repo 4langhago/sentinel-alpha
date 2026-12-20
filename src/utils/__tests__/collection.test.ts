@@ -12,6 +12,8 @@ const blobs = vi.hoisted(() => ({
   writes: [] as string[],
   failReads: new Set<string>(),
   failWrites: false,
+  /** 이만큼 쓴 뒤부터 실패한다 (저장 도중 강제 종료 흉내) */
+  writesLeft: Infinity,
 }))
 
 vi.mock('@netlify/blobs', () => ({
@@ -27,7 +29,7 @@ vi.mock('@netlify/blobs', () => ({
         return JSON.parse(data().get(key) ?? 'null')
       },
       setJSON: async (key: string, value: unknown) => {
-        if (blobs.failWrites) throw new Error('쓰기 실패')
+        if (blobs.failWrites || blobs.writesLeft-- <= 0) throw new Error('쓰기 실패')
         blobs.writes.push(`${name}:${key}`)
         data().set(key, JSON.stringify(value))
       },
@@ -89,6 +91,7 @@ beforeEach(() => {
   blobs.writes.length = 0
   blobs.failReads.clear()
   blobs.failWrites = false
+  blobs.writesLeft = Infinity
 })
 afterEach(() => vi.unstubAllGlobals())
 
@@ -215,6 +218,28 @@ describe('실거래 수집', () => {
     blobs.failReads.add('index.json')
     await expect(runTradeRefresh({ serviceKey: 'k', sidoFilter: ['세종'] })).rejects.toThrow('읽기 실패')
     expect(blobs.writes).toEqual([])
+  })
+
+  it('시군구 샤드를 하나라도 못 읽으면 인덱스를 쓰지 않아 서비스가 그대로 남는다', async () => {
+    const items = [trade('11110', 'a'), trade('26110', 'b')]
+    seed('trades', buildShards({ items, last_update: ago(2), source: 'molit' }))
+    const before = read('trades', 'index.json')
+    fakeApi(oneDeal)
+    blobs.failReads.add('sgg/26110.json')
+    expect(await runTradeRefresh({ serviceKey: 'k', sidoFilter: ['세종'] })).toMatchObject({ ok: false, reason: 'save_failed' })
+    expect(read('trades', 'index.json')).toEqual(before)
+  })
+
+  it('인덱스에서 빠진 지역의 샤드가 남아 있으면 되찾는다', async () => {
+    const items = [trade('11110', 'a'), trade('26110', 'b')]
+    seed('trades', buildShards({ items, last_update: ago(2), source: 'molit' }))
+    const broken = read('trades', 'index.json')
+    delete broken.sgg['26110']
+    blobs.stores.get('trades')?.set('index.json', JSON.stringify({ ...broken, total_items: 1 }))
+    fakeApi(oneDeal)
+    await runTradeRefresh({ serviceKey: 'k', sidoFilter: ['세종'] })
+    expect(read('trades', 'index.json').sgg['26110'].total).toBe(1)
+    expect(read('trades', 'sido/부산.json').items).toHaveLength(1)
   })
 
   it('저장에 실패해도 쓴 호출 수는 돌려준다', async () => {
@@ -348,6 +373,60 @@ describe('공매 수집', () => {
     onbid(2)
     blobs.failWrites = true
     expect(await runAuctionRefresh({ serviceKey: 'k' })).toMatchObject({ ok: false, reason: 'save_failed', calls: 2 })
+  })
+
+  it('지역이 바로잡힌 물건은 옛 지역에서 빠지고 처음 본 시각을 지킨다', async () => {
+    const moved = { ...auction('0007-1-0-1'), sgg_code: '', sgg: '', first_seen_at: '2026-01-01T00:00:00.000Z' }
+    seed('auctions', buildAuctionShards({
+      items: [moved, auction('old-1')], last_update: ago(2), source: 'onbid', division_watermarks: marks(2),
+    }))
+    onbid(1)
+    await runAuctionRefresh({ serviceKey: 'k', divisionOverride: '0007' })
+    expect(read('auctions', 'auction/orphan.json').items).toEqual([])
+    const stored = read('auctions', 'auction/sgg/11110.json').items.filter((it: any) => it.id === moved.id)
+    expect(stored).toMatchObject([{ sgg_code: '11110', first_seen_at: moved.first_seen_at }])
+    expect(index().total_items).toBe(501)
+  })
+
+  it('저장이 어느 순간에 끊겨도 물건을 잃지 않고, 남은 중복은 다음 실행이 걷어 낸다', async () => {
+    // 물건마다 [옛 지역, 새 지역]. 11680은 인덱스에 없던 지역, ''는 코드가 없는 물건이다.
+    const moves = { a: ['', '11110'], b: ['11140', '11110'], c: ['11110', ''], d: ['11140', '11680'], e: ['', '11680'] }
+    const at = (id: string, sgg_code: string) => ({ ...auction(id), sgg_code })
+    const items = [
+      ...Object.entries(moves).map(([id, [from]]) => at(`${id}-1`, from)),
+      at('keep-1', ''), at('keep-2', '11140'), at('keep-3', '11110'),
+    ]
+    const item = (id: string, to: string) =>
+      `<item><cltrMngNo>${id}</cltrMngNo><pbctCdtnNo>1</pbctCdtnNo><ltnoPnu>${to && `${to}10100100010000`}</ltnoPnu><lctnSdnm>서울특별시</lctnSdnm><lctnSggnm>구</lctnSggnm><cltrBidEndDt>209912311600</cltrBidEndDt></item>`
+    const api = () => fakeApi(() => xml(Object.entries(moves).map(([id, [, to]]) => item(id, to)), 5))
+    /** 인덱스를 따라가면 닿는 물건들 */
+    const ids = () => ['orphan', ...Object.keys(index().sgg).map((code) => `sgg/${code}`)]
+      .flatMap((k) => read('auctions', `auction/${k}.json`)?.items.map((it: any) => it.id) || []) as string[]
+    for (let writes = 0; ; writes++) {
+      seed('auctions', buildAuctionShards({ items, last_update: ago(2), source: 'onbid', division_watermarks: marks(2) }))
+      api()
+      blobs.writesLeft = writes
+      const first = await runAuctionRefresh({ serviceKey: 'k', divisionOverride: '0007' })
+      for (const it of items) expect(ids()).toContain(it.id)
+
+      // 다른 재산유형의 실행이 먼저 와도 저장이 막히거나 중복이 집계되지 않는다
+      blobs.writesLeft = Infinity
+      fakeApi(() => xml([item('other', '11140')], 1))
+      expect((await runAuctionRefresh({ serviceKey: 'k', divisionOverride: '0010' })).ok).toBe(true)
+      for (const it of items) expect(ids()).toContain(it.id)
+      api()
+      expect((await runAuctionRefresh({ serviceKey: 'k', divisionOverride: '0007' })).ok).toBe(true)
+      expect(new Set(ids()).size).toBe(ids().length)
+      expect(index().total_items).toBe(items.length + 1)
+      if (first.ok) break
+    }
+  })
+
+  it('시군구 코드가 없는 물건의 샤드가 사라졌으면 저장하지 않는다', async () => {
+    seedAuctions(marks(2))
+    blobs.stores.get('auctions')?.delete('auction/orphan.json')
+    onbid(1)
+    expect(await runAuctionRefresh({ serviceKey: 'k', divisionOverride: '0007' })).toMatchObject({ ok: false, reason: 'save_failed' })
   })
 
   it('되돌아가는 중에 호출을 다 쓰거나 0건 응답을 받으면 완주로 치지 않는다', async () => {
