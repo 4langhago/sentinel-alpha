@@ -15,6 +15,7 @@ import {
   computeAuctionStats,
   withEffectiveStatus,
   effectiveStatus,
+  bidEndMs,
 } from './lib/auctionStorage.mjs'
 
 const json = (body, status = 200) =>
@@ -521,9 +522,13 @@ const handle = async (req) => {
     if (excludeShare) items = items.filter((it) => it.share_deal !== true)
     if (bidMethods.length) items = items.filter((it) => bidMethods.includes(it.bid_method))
     if (deadlineDays > 0) {
-      const until = new Date(Date.now() + deadlineDays * 86_400_000).toISOString()
-      const now = new Date().toISOString()
-      items = items.filter((it) => it.bid_end_at && it.bid_end_at > now && it.bid_end_at <= until)
+      // bid_end_at(+09:00)을 UTC 문자열과 비교하면 9시간 어긋나므로 시각으로 비교한다.
+      const now = Date.now()
+      const until = now + deadlineDays * 86_400_000
+      items = items.filter((it) => {
+        const end = bidEndMs(it)
+        return end !== null && end > now && end <= until
+      })
     }
 
     // 마감임박이 기본 정렬이다. 공매는 "언제까지 넣을 수 있는가"가 가장 급한 정보라

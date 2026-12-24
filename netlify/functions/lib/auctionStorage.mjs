@@ -28,6 +28,22 @@ export { PREFIX as AUCTION_PREFIX }
 const REGION_CONCURRENCY = 8
 
 /**
+ * 입찰 종료 시각을 밀리초로. 마감 판정은 반드시 이 값으로 한다.
+ *
+ * bid_end_at은 온비드 값 그대로 한국 시각(`2026-12-24T10:00:00+09:00`)이고, 현재 시각은
+ * toISOString()의 UTC(`…T01:00:00.000Z`)다. 둘을 문자열로 비교하면 오프셋을 무시해
+ * 9시간 늦게 마감으로 본다 — 오전 10시에 끝난 물건이 저녁 7시까지 입찰 가능으로 보였다.
+ * (저장된 bid_end_at끼리의 정렬은 모두 +09:00이라 문자열 비교로도 맞는다.)
+ *
+ * @returns {number|null} 비어 있거나 읽을 수 없으면 null — "종료일시를 모른다"로 다룬다.
+ */
+export function bidEndMs(it) {
+  if (!it?.bid_end_at) return null
+  const t = Date.parse(it.bid_end_at)
+  return Number.isNaN(t) ? null : t
+}
+
+/**
  * 물건의 실제 상태를 계산한다.
  *
  * 시군구 샤드에 저장된 status는 그 샤드를 마지막으로 쓴 시점의 값이라,
@@ -41,7 +57,8 @@ const REGION_CONCURRENCY = 8
 export function effectiveStatus(it, nowIso = new Date().toISOString()) {
   if (!it) return 'CLOSED'
   if (it.status === 'CLOSED') return 'CLOSED'
-  if (it.bid_end_at && it.bid_end_at <= nowIso) return 'CLOSED'
+  const end = bidEndMs(it)
+  if (end !== null && end <= Date.parse(nowIso)) return 'CLOSED'
   return it.status || 'OPEN'
 }
 
@@ -209,10 +226,10 @@ function createAuctionShardBuilder(nowIso) {
   const byUse = {}
   // 온비드가 "미정"을 2999년으로 적어 보내는 물건이 있다(2026-09-05 실측 87건). 3년 앞을
   // 넘는 종료일시는 실제 일정이 아니라고 보고 마감임박 판정에서만 제외한다.
-  const plausibleEndMax = new Date(Date.now() + 3 * 365 * 24 * 60 * 60 * 1000).toISOString()
+  const now = Date.now()
+  const plausibleEndMax = now + 3 * 365 * 24 * 60 * 60 * 1000
   // 마감임박: 아직 안 끝났고 종료일시가 미래인 물건만. 사용자 체감 가치가 가장 큰 목록이다.
   const deadline = topList(DEADLINE_SHARD_LIMIT, byDeadline)
-  const now = new Date().toISOString()
 
   return {
     get total() {
@@ -256,7 +273,8 @@ function createAuctionShardBuilder(nowIso) {
         const division = divisions.get(key)
         division.total++
         division.top.add(it)
-        if (it.status !== 'CLOSED' && it.bid_end_at && it.bid_end_at > now && it.bid_end_at < plausibleEndMax) {
+        const end = bidEndMs(it)
+        if (it.status !== 'CLOSED' && end !== null && end > now && end < plausibleEndMax) {
           deadline.add(it)
         }
         if (it.prpt_div) byDivision[it.prpt_div] = (byDivision[it.prpt_div] || 0) + 1
@@ -451,6 +469,8 @@ export async function readAllAuctions({ allowIncomplete = false } = {}) {
 export function mergeAuctions(existing, incoming, seenIds, seenAt) {
   const map = new Map()
   for (const it of existing) map.set(it.id, it)
+  // seenAt은 UTC(Z)이고 bid_end_at은 +09:00이라 문자열로 비교하면 안 된다(bidEndMs 참고).
+  const seenMs = Date.parse(seenAt)
 
   let closed = 0
   // 이번 병합으로 내용이 바뀐 시도. 증분 저장에서 이 시도의 샤드만 다시 쓴다.
@@ -464,16 +484,21 @@ export function mergeAuctions(existing, incoming, seenIds, seenAt) {
     // 입찰 종료일시가 이미 지난 물건만 마감으로 본다. 아직 미래인데 안 보인 것은
     // 이번 수집이 거기까지 못 간 것으로 보고 그대로 둔다(다음 실행에서 다시 확인된다).
     //
-    // bid_end_at이 비어 있으면 마감 여부를 판단할 근거가 없다. 이때 마감으로 처리하면
-    // 위에서 막으려던 오마감이 이 물건들에서만 그대로 재현된다. 대신 유예기간을 둔다 —
-    // CLOSED_GRACE_MS 동안 한 번도 다시 안 보이면 그때 닫는다. 그 사이 한 번이라도
-    // 보이면 last_seen_at이 갱신되어 유예가 초기화된다.
-    if (old.bid_end_at) {
-      if (old.bid_end_at > seenAt) continue
+    // bid_end_at이 비어 있으면(또는 읽을 수 없으면) 마감 여부를 판단할 근거가 없다. 이때
+    // 마감으로 처리하면 위에서 막으려던 오마감이 이 물건들에서만 그대로 재현된다. 대신
+    // 유예기간을 둔다 — CLOSED_GRACE_MS 동안 한 번도 다시 안 보이면 그때 닫는다. 그 사이
+    // 한 번이라도 보이면 last_seen_at이 갱신되어 유예가 초기화된다.
+    //
+    // 아래 조건은 "닫을 근거가 확인될 때만 닫는다"로 쓴다(`!(… >= …)`). seenAt을 읽을 수
+    // 없으면 비교가 모두 거짓(NaN)이 되는데, `end > seenMs` 꼴로 쓰면 그때 진행 중인 물건이
+    // 전부 마감으로 넘어간다.
+    const end = bidEndMs(old)
+    if (end !== null) {
+      if (!(end <= seenMs)) continue
     } else {
       const lastSeen = Date.parse(old.last_seen_at || old.first_seen_at || '')
-      const elapsed = Number.isNaN(lastSeen) ? 0 : Date.parse(seenAt) - lastSeen
-      if (elapsed < CLOSED_GRACE_MS) continue
+      const elapsed = Number.isNaN(lastSeen) ? 0 : seenMs - lastSeen
+      if (!(elapsed >= CLOSED_GRACE_MS)) continue
     }
     // 마지막으로 본 시각(last_seen_at)은 그대로 두어 "우리가 언제까지 확인했는지"가
     // 화면에 정직하게 남게 한다.
